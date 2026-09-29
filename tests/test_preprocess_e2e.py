@@ -90,19 +90,21 @@ def test_run_preprocess_end_to_end(e2e_config, tmp_path, monkeypatch):
     with open(freq_path, "w", encoding="utf-8") as f:
         json.dump({"长": {"zhang": 1.0}}, f)
     original_prepare = preprocessor._prepare_val_batch
-    observed = []
+    # Dataset.map may execute in a worker even with num_proc=1.
+    # Observe the assertion through a file, not a process-local list.
+    observed_path = tmp_path / "validation_frequency_checked"
 
     def checked_prepare(batch, tokenizer, config):
         with open(freq_path, encoding="utf-8") as f:
             saved = json.load(f)
         assert tokenizer.character_pinyin_frequency == saved
         assert saved != {"长": {"zhang": 1.0}}
-        observed.append(True)
+        observed_path.write_text("checked", encoding="utf-8")
         return original_prepare(batch, tokenizer, config)
 
     monkeypatch.setattr(preprocessor, "_prepare_val_batch", checked_prepare)
     run_preprocess(e2e_config, generate_val=True)
-    assert observed, "the validation materializer must exercise the refreshed tokenizer"
+    assert observed_path.exists(), "the validation materializer must exercise the refreshed tokenizer"
 
     # train MDS index written
     train_index = tmp_path / "datasets" / "train" / "index.json"
