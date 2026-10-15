@@ -1,99 +1,92 @@
 # PhonoP2C
 
-PhonoP2C（Fast Pinyin-to-Chinese）是一个拼音转汉字的端到端研究项目：输入"中文上下文 + 拼音音节"，输出汉字。新标准架构采用编码器-解码器设计——**pre 模型是因果解码器**（读取中文序列，交叉注意力参考拼音编码器的隐状态，`lm_proj` 输出 `chinese_vocab` logits），**post 模型是双向编码器**（读取拼音序列，输出隐状态与 logits 掩码，不输出 logits）；编码器序列位置 id 位于解码器之后（RoPE）。训练时使用两遍前向（无条件 + 条件），两个 loss（unconditional_loss / conditional_loss）分别记录。
+PhonoP2C 是一个结合中文上文进行拼音转汉字的模型研究项目，提供数据预处理、模型训练、推理演示和部署导出工具。输入是中文上文和拼音音节，输出是汉字。
 
-PhonoP2C (Fast Pinyin-to-Chinese) is an end-to-end research project on pinyin-to-Chinese conversion: "Chinese context + pinyin syllables" in, Chinese characters out. The new-standard architecture is encoder-decoder — the **pre model is a causal decoder** (reads the Chinese sequence, cross-attends over the pinyin encoder's hidden states, and outputs `chinese_vocab` logits via `lm_proj`), while the **post model is a bidirectional encoder** (reads the pinyin sequence and outputs hidden states plus a logits mask; no logits). Encoder sequence position ids are placed after the decoder (RoPE). Training uses a two-pass forward (unconditional + conditional) whose losses are logged separately.
+PhonoP2C is a research project on converting pinyin into Chinese characters using preceding Chinese text as context. It provides data preprocessing, model training, inference demos, and deployment export tools. It takes Chinese context and pinyin syllables as input and produces Chinese characters.
 
-## 项目结构
+训练后的模型可导出为 [phono-core](https://github.com/phono-project/phono-core) 使用的模型包；[Euphony](https://github.com/phono-project/Euphony) 则提供基于该引擎的 Windows 输入法。使用现成模型进行应用集成，可从 phono-core 的 SDK 和演示程序开始；本仓库用于训练、实验与导出。
 
-- `main.py` / `tasks/` — Hydra 入口与训练、预处理任务
-- `datasets_pipeline/` — 数据层（`dataset.py`、`preprocessor.py`）与共享组件（`constants.py`、`pinyin.py`、`segments.py`）
-- `tools/` / `tokenizer/` — 语料子集抽取、v2.2 模型包构建与三词表 tokenizer（含 `sample_heteronym` 异读采样）
-- `model/` — 解码器 / 编码器、注意力、SwiGLU、MoE、RoPE、KV Cache 自定义算子、`beam_search.py`
-- `loss/` / `metrics/` / `utils/` — 损失、评估指标（含 beam search Top-K 句准确率）与 float8 工具
-- `export/` / `demo.py` — Hydra ExecuTorch 导出任务与推理演示
-- `config/` / `vocabs/` / `datasets/` / `checkpoints/` — 配置、词表、数据与产出
+Trained models can be exported as packages for [phono-core](https://github.com/phono-project/phono-core), the inference engine used by the [Euphony](https://github.com/phono-project/Euphony) Windows input method. For application integration with existing models, start with phono-core's SDK and demos. This repository supports training, experiments, and export.
 
-## Project Layout
+## 环境准备 / Environment setup
 
-- `main.py` / `tasks/` — Hydra entry point and train / preprocess tasks
-- `datasets_pipeline/` — data layer (`dataset.py`, `preprocessor.py`) and shared components (`constants.py`, `pinyin.py`, `segments.py`)
-- `tools/` / `tokenizer/` — corpus subsetting, v2.2 package building, and the three-vocabulary tokenizer (incl. `sample_heteronym`)
-- `model/` — decoder / encoder, attention, SwiGLU, MoE, RoPE, custom KV-cache ops, `beam_search.py`
-- `loss/` / `metrics/` / `utils/` — losses, metrics (incl. beam-search Top-K sentence accuracy), float8 utilities
-- `export/` / `demo.py` — Hydra ExecuTorch export task and inference demo
-- `config/` / `vocabs/` / `datasets/` / `checkpoints/` — configs, vocabularies, data, outputs
+当前 Pixi 环境面向 Linux x86_64，使用 Python 3.13、CUDA 13 和 cu130 版 PyTorch。在仓库根目录安装环境，后续命令通过 `pixi run` 执行。完整依赖见 [pixi.toml](pixi.toml)。
 
-## 工作流
+The Pixi environment targets Linux x86_64 with Python 3.13, CUDA 13, and the cu130 build of PyTorch. Install it from the repository root and run subsequent commands through `pixi run`. See [pixi.toml](pixi.toml) for dependencies.
 
-1. 语料放入 `datasets/pretrain_base`，可选先用 `tools/subset.py` 抽取子集。
-2. `python main.py task=preprocess`（或 `python -m datasets_pipeline.preprocessor --preprocess`）将语料规范化为 MDS / Arrow 数据集（`datasets/pretrain_v2`），并统计字-音频率写入 `vocabs/characters_pronounce_frequency.json`。
-3. `main.py` 联合训练两个子模型（两遍前向），产出 `checkpoints/`（pre / post 分别保存）。
-4. `main.py task=export` 导出 ExecuTorch .pte 文件（pre 多图程序 / post）。
-5. `tools/build_pack_v2_2.py` 校验导出结果、模型配置与词表，并组装与 phono-core 兼容的 v2.2 模型包；`demo.py` 提供参数化的 greedy / beam 推理演示。
+```sh
+pixi install
+```
 
-## Workflow
+## 训练与推理 / Training and inference
 
-1. Put raw corpora in `datasets/pretrain_base`; optionally extract a subset with `tools/subset.py` first.
-2. `python main.py task=preprocess` (or `python -m datasets_pipeline.preprocessor --preprocess`) normalizes corpora into MDS / Arrow datasets (`datasets/pretrain_v2`) and writes per-character pronunciation frequencies to `vocabs/characters_pronounce_frequency.json`.
-3. `main.py` jointly trains both sub-models (two-pass forward), producing `checkpoints/` (pre / post saved individually).
-4. `main.py task=export` exports ExecuTorch `.pte` files (multi-graph pre program / post).
-5. `tools/build_pack_v2_2.py` validates exports, model configurations, and vocabularies before assembling a phono-core-compatible v2.2 package; `demo.py` provides a parameterized greedy / beam inference demo.
+### 1. 准备数据 / Prepare data
 
-## 运行环境
+按 [数据集配置](config/dataset/pretrain_v2.yaml)设置语料来源和输出目录；默认工作流使用 `datasets/pretrain_base` 下的语料，生成 `datasets/pretrain_v2` 下的 MDS 训练集与 Arrow 验证集。大语料可先用 `tools/subset.py` 抽取子集，使用前需设置该脚本的输入、输出路径。详细步骤见 [中文](docs/zh-cn/preprocess.md) / [English](docs/en-us/preprocess.md)。
 
-项目使用 pixi（`pixi.toml`）：Python 3.13、CUDA 13 runtime、cu130 版 PyTorch，以及 jieba、pypinyin、zhconv-rs、streaming（MosaicML）、datasets、hydra-core、wandb、netcal、torchao、bitsandbytes、executorch 和代码质量工具（black、isort、flake8、mypy）。常用命令：
+Set corpus sources and output paths in the [dataset configuration](config/dataset/pretrain_v2.yaml). The default workflow reads corpora under `datasets/pretrain_base` and produces MDS training data and Arrow validation data under `datasets/pretrain_v2`. For large corpora, optionally configure the input and output paths in `tools/subset.py` and use it to extract a subset. See the [preprocessing guide](docs/en-us/preprocess.md) for details.
 
-- `pixi install` / `pixi run python ...` 运行任意脚本。
-- `python tools/subset.py` — 构建语料子集。
-- `python main.py task=preprocess` — 完整预处理（配置见 `config/dataset/pretrain_v2.yaml`）。
-- `python main.py` — 训练（可通过 Hydra 覆盖配置）。
-- `python -m pytest tests` — 运行测试。
-- `python main.py task=export` — ExecuTorch 导出；输入、输出、示例图尺寸、量化与清单配置见 `config/task/export.yaml`。
-- `python tools/build_pack_v2_2.py --help` — 校验导出产物并构建 phono-core v2.2 模型包。
-- `python demo.py --checkpoint <目录> --text <上下文> --pinyin <音节...>` — 推理演示。
+```sh
+pixi run python main.py task=preprocess
+```
 
-## Environment
+### 2. 训练 / Train
 
-The project uses pixi (`pixi.toml`): Python 3.13, CUDA 13 runtime, PyTorch cu130 build, plus jieba, pypinyin, zhconv-rs, streaming (MosaicML), datasets, hydra-core, wandb, netcal, torchao, bitsandbytes, executorch, and quality tools (black, isort, flake8, mypy). Typical workflow commands:
+检查 [训练配置](config/task/train.yaml)和 [设备配置](config/system/default.yaml)，再启动训练。检查点包含 `pre_model/` 和 `post_model/` 两个子目录。模型参数、训练选项与评估指标见 [中文](docs/zh-cn/train.md) / [English](docs/en-us/train.md)。
 
-- `pixi install` / `pixi run python ...` to run any script.
-- `python tools/subset.py` — build a corpus subset.
-- `python main.py task=preprocess` — full preprocessing (config in `config/dataset/pretrain_v2.yaml`).
-- `python main.py` — train (configuration can be overridden via Hydra).
-- `python -m pytest tests` — run the test suite.
-- `python main.py task=export` — ExecuTorch export; inputs, outputs, example graph dimensions, quantization, and manifest options are configured in `config/task/export.yaml`.
-- `python tools/build_pack_v2_2.py --help` — validate exported artifacts and build a phono-core v2.2 model package.
-- `python demo.py --checkpoint <dir> --text <context> --pinyin <syllables...>` — inference demo.
+Review the [training configuration](config/task/train.yaml) and [device configuration](config/system/default.yaml), then start training. Checkpoints contain `pre_model/` and `post_model/` subdirectories. See the [training guide](docs/en-us/train.md) for model parameters, training options, and evaluation metrics.
 
-## 文档
+```sh
+pixi run python main.py task=train
+```
 
-项目文档按预处理、训练、导出与推理三个部门组织，每份文档按部门层和函数层描述组件，详细用法请阅读对应文档：
+### 3. 试用检查点 / Try a checkpoint
 
-- [预处理部门（preprocess.md）](docs/zh-cn/preprocess.md) — `tools/subset.py`、`datasets_pipeline/preprocessor.py`、`tokenizer/`、数据层
-- [训练部门（train.md）](docs/zh-cn/train.md) — 模型架构、`main.py`、hydra 配置、Trainer、损失与指标
-- [导出与推理部门（export.md）](docs/zh-cn/export.md) — ExecuTorch 导出与推理演示
+将 `<checkpoint-dir>` 替换为包含两个子模型的检查点目录。`--text` 提供中文上文，`--pinyin` 接收以空格分隔的拼音音节。
 
-详细中文文档见 [docs/zh-cn/](docs/zh-cn/README.md)。
+Replace `<checkpoint-dir>` with a checkpoint directory containing both sub-models. `--text` supplies Chinese context, and `--pinyin` takes space-separated pinyin syllables.
 
-## Documentation
+```sh
+pixi run python demo.py --checkpoint <checkpoint-dir> --text "今天" --pinyin tian qi hen hao
+```
 
-The project documentation is organized into three departments — preprocess, train, export & inference — each describing components at department and function levels. For details, see:
+## 导出部署 / Export for deployment
 
-- [Preprocess department (preprocess.md)](docs/en-us/preprocess.md) — `tools/subset.py`, `datasets_pipeline/preprocessor.py`, `tokenizer/`, data layer
-- [Train department (train.md)](docs/en-us/train.md) — model architecture, `main.py`, hydra configs, Trainer, losses and metrics
-- [Export & Inference department (export.md)](docs/en-us/export.md) — ExecuTorch export and inference demo
+在 [导出配置](config/task/export.yaml)中设置检查点、输出目录和量化方式，再导出 ExecuTorch 模型。随后使用 `tools/build_pack_v2_2.py`，结合模型配置、词表及所需的分词资源组装 phono-core v2.2 模型包。完整打包参数与示例见 [中文](docs/zh-cn/export.md) / [English](docs/en-us/export.md)。
 
-Detailed documentations can be found at [docs/en-us/](docs/en-us/README.md).
+Set the checkpoint, output directory, and quantization mode in the [export configuration](config/task/export.yaml), then export the ExecuTorch models. Use `tools/build_pack_v2_2.py` with the model configuration, vocabularies, and required segmentation resources to assemble a phono-core v2.2 package. See the [export guide](docs/en-us/export.md) for packaging arguments and examples.
 
-## 许可证与最终声明
+```sh
+pixi run python main.py task=export
+pixi run python tools/build_pack_v2_2.py --help
+```
 
-由于本人精力有限，而且文档大部分使用了 LLM 生成，不可避免的会存在纰漏、更新不及时等问题。如果发现有任何问题，欢迎提出 issues。
+## 模型概览 / Model overview
 
-本项目基于 Apache License 2.0 开源，详见 [LICENSE](LICENSE)。
+模型采用编码器—解码器架构：拼音编码器表示待转换的音节序列，中文解码器结合上文生成汉字。训练同时学习中文历史建模和拼音条件下的汉字预测。两部分在代码中分别命名为 `post` 和 `pre`；两遍前向、注意力与损失定义见 [模型与训练说明](docs/zh-cn/train.md)。
 
-## License and Final Note
+The model uses an encoder-decoder architecture: a pinyin encoder represents the input syllables, and a Chinese decoder generates characters using preceding context. Training learns both Chinese history modeling and pinyin-conditioned prediction. The encoder is named `post` and the decoder `pre` in code. See the [model and training guide](docs/en-us/train.md) for the two-pass forward process, attention, and losses.
 
-Due to my limited time and resources, and since most of this documentation was generated by an LLM, there may inevitably be errors or outdated information. If you find any issues, please feel free to open an issue.
+## 代码、测试与文档 / Code, tests, and documentation
 
-Open-sourced under the Apache License 2.0; see [LICENSE](LICENSE).
+| 路径 / Path | 用途 / Purpose |
+| --- | --- |
+| `main.py`, `tasks/` | 任务入口与训练流程 / Task entry points and training |
+| `datasets_pipeline/`, `tools/subset.py` | 数据处理与语料抽样 / Data processing and corpus sampling |
+| `model/`, `tokenizer/`, `loss/`, `metrics/` | 模型、分词器、损失和评估 / Models, tokenizer, losses, and evaluation |
+| `export/`, `tools/build_pack_v2_2.py`, `demo.py` | 导出、打包与推理 / Export, packaging, and inference |
+| `config/`, `vocabs/` | 运行配置与词表 / Configuration and vocabularies |
+
+运行测试 / Run tests:
+
+```sh
+pixi run python -m pytest tests
+```
+
+详细文档入口 / Documentation index: [中文](docs/zh-cn/README.md) · [English](docs/en-us/README.md)。
+
+## 许可证与反馈 / License and feedback
+
+本项目使用 [Apache License 2.0](LICENSE)。问题与建议请提交至 [Issues](https://github.com/phono-project/PhonoP2C/issues)。
+
+Licensed under [Apache License 2.0](LICENSE). Report problems and suggestions through [Issues](https://github.com/phono-project/PhonoP2C/issues).

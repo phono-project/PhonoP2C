@@ -1,8 +1,8 @@
-# 导出与推理部门（zh-CN）
+# 导出与推理
 
-## 1. 部门概述
+## 1. 概述
 
-本部门包含两项训练后操作：
+训练后可进行以下操作：
 
 - `export/` 实现将 pre 和 post 模型导出为 ExecuTorch `.pte` 程序的 Hydra task。
 - `demo.py` 从 PyTorch checkpoint 执行 greedy 或 beam-search 推理。

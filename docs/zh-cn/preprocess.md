@@ -1,28 +1,28 @@
-# 预处理部门（zh-CN）
+# 数据预处理
 
-## 1. 部门概述
+## 1. 概述
 
-预处理部门把原始文本语料转换为训练部门可直接消费的样本。输入是原始语料 文件（JSONL、纯文本、parquet）和词表定义文件；输出是：
+预处理流水线把原始文本语料转换为训练流程可直接消费的样本。输入是原始语料 文件（JSONL、纯文本、parquet）和词表定义文件；输出是：
 
-- `datasets/pretrain_v1/train` — MDS（MosaicML StreamingDataset）训练集， 分片并压缩（zstd），每个样本包含 `text_list`、`pinyin_list`（嵌套的逐字 读音，JSON）和 `labels`。
-- `datasets/pretrain_v1/val` — HF Arrow 验证集，每个样本物化了 `prefix` / `suffix` / `pinyin` 字段。
-- 中间产物 `datasets/pretrain_v1/train_original` 和 `datasets/pretrain_v1/val_original`。
+- `datasets/pretrain_v2/train` — MDS（MosaicML StreamingDataset）训练集， 分片并压缩（zstd），每个样本包含 `text_list`、`pinyin_list`（嵌套的逐字 读音，JSON）和 `labels`。
+- `datasets/pretrain_v2/val` — HF Arrow 验证集，每个样本物化了 `prefix` / `suffix` / `pinyin` 字段。
+- 中间产物 `datasets/pretrain_v2/train_original` 和 `datasets/pretrain_v2/val_original`。
 
-本部门包含：
+相关组件：
 
 | 组件 | 文件 | 职责 |
 |---|---|---|
 | 语料子集抽取 | `tools/subset.py` | 从大语料中抽取随机子集并输出 parquet |
-| 主流水线 | `preprocessor.py` | 规范化、分段、采样、拼音标注，写出训练/验证集 |
+| 主流水线 | `datasets_pipeline/preprocessor.py` | 规范化、分段、采样、拼音标注，写出训练/验证集 |
 | 分词器 | `tokenizer/` | 三词表分词器；编码/解码；拼音->汉字可能性掩码 |
 | 词表资产 | `vocabs/` | chinese_vocab.txt、context_vocab.txt、pinyin_vocab.txt、config.yaml |
-| 训练数据层 | `dataset.py` | 在线变换（片段选择、拼音增强）、NJT collate、流式数据集 |
+| 训练数据层 | `datasets_pipeline/dataset.py` | 在线变换（片段选择、拼音增强）、NJT collate、流式数据集 |
 
-`dataset.py` 在此处描述，因为它是数据表示层；训练部门消费它（见 `train.md`）。
+`datasets_pipeline/dataset.py` 在此处描述，因为它是数据表示层；训练流程消费它（见 `train.md`）。
 
 ## 2. `tools/subset.py` — 语料子集抽取器
 
-**功能：** 独立的辅助工具：从已有数据集（HF `save_to_disk` 目录或 parquet 文件/目录）中抽取随机子集并保存为 parquet 分片。用于构建较小的可用语料， 例如 `preprocessor.py` 消费的 fineweb 子集。
+**功能：** 独立的辅助工具：从已有数据集（HF `save_to_disk` 目录或 parquet 文件/目录）中抽取随机子集并保存为 parquet 分片。用于构建较小的可用语料， 例如 `datasets_pipeline/preprocessor.py` 消费的 fineweb 子集。
 
 **用法：** 直接运行：`python tools/subset.py`。配置通过模块常量： `INPUT_PATH`、`OUTPUT_PATH`、`INPUT_FORMAT`（`"hf"` 或 `"parquet"`）、 `SUBSET_SIZE`（比例或绝对行数）、`SEED`（默认 114514）、`NUM_SHARDS` （默认 20）。
 
@@ -51,14 +51,14 @@
 #### `main()`
 - 功能：编排 加载 -> 抽子集 -> 保存，并打印源/子集行数。
 
-## 3. `preprocessor.py` — 主预处理流水线
+## 3. `datasets_pipeline/preprocessor.py` — 主预处理流水线
 
 **功能：** 核心预处理流水线：规范化原始文本，切成中文 / 停顿标点 / 非中文 三类连续片段，把片段切成限定长度的样本，为中文片段计算嵌套的逐字拼音， 切分训练/验证集，训练集以 MDS 并行写出，验证集以 HF Arrow 写出。
 
 **用法：** 命令行两个开关：
 
-- `python preprocessor.py --preprocess` — 运行完整流水线（所有数据源 -> 拼接 -> 字符统计 -> 训练/验证切分 -> MDS 训练集 -> Arrow 验证集原始版）。
-- `python preprocessor.py --generate_val` — 读取 `val_original`，物化出 准备好的验证集（`prefix`/`suffix`/`pinyin` 三列）。
+- `pixi run python -m datasets_pipeline.preprocessor --preprocess` — 运行完整流水线（所有数据源 -> 拼接 -> 字符统计 -> 训练/验证切分 -> MDS 训练集 -> Arrow 验证集原始版）。
+- `pixi run python -m datasets_pipeline.preprocessor --generate_val` — 读取 `val_original`，物化出 准备好的验证集（`prefix`/`suffix`/`pinyin` 三列）。
 
 分词器由 `vocabs/config.yaml` 构建（`P2CTokenizer.from_config`）。
 
@@ -69,7 +69,7 @@
 - 切分与输出：`SPLIT_RATIO=0.995`、训练/验证/原始输出目录、 `NUM_VAL_SHARDS=1`、`NUM_ORIGIN_SHARDS=15`、`SHUFFLE_SEED=114514`、 `NUM_PROC=15`、`BATCH_SIZE=8`。
 - MDS：`MDS_COMPRESSION="zstd"`、`MDS_SIZE_LIMIT=1<<28`（约 256 MB/分片）、 列定义为 `text_list: json`、`pinyin_list: str`、`labels: json`。
 - 验证集增强参数：`DROP_VOWELS=0.2`、`DROP_LAST_VOWEL=0.3`、 `VOWELS_DROPRATE_MIN=0.5`、`VOWELS_DROPRATE_MAX=1.0`、 `HETERONYM_CONFUSION=0.1`、`NO_CONTEXT_PROB=0.2`、`FORWARD_RATIO=0.0`。
-- 片段标签：`PAUSE_LABEL=0`、`CHINESE_LABEL=1`、`NON_CHINESE_LABEL=2` （必须与 `dataset.py` 一致）。
+- 片段标签：`PAUSE_LABEL=0`、`CHINESE_LABEL=1`、`NON_CHINESE_LABEL=2` （必须与 `datasets_pipeline/dataset.py` 一致）。
 
 ### 辅助函数
 
@@ -98,7 +98,7 @@
 
 #### `resolve_pinyin_list(pinyin_raw, heteronym_confusion_p=0.0)`
 - 功能：把逐字读音列表压平为每个字一个读音。
-- 用法：验证集增强使用；`dataset.py` 中同名函数用于训练。
+- 用法：验证集增强使用；`datasets_pipeline/dataset.py` 中同名函数用于训练。
 - 行为：默认取每字第一个（最可能）读音；当 `heteronym_confusion_p > 0` 且某字有多个读音时，以该概率随机选一个非首位读音（仅训练期噪声）。
 
 #### `build_val_pinyin(pinyin_flat_readings)`
@@ -141,7 +141,7 @@
 
 #### `select_span(labels, k, direction="backward")`
 - 功能：把 1 起始的中文片段序号 `k` 映射为 `(sel, end, chinese_offset)`：`prefix = segments[0:sel]`、 `suffix = segments[sel:end]`（连续中文段），拼音切片为 `[chinese_offset : chinese_offset + (end - sel)]`。
-- 用法：由 `_prepare_val_batch` 使用；`dataset.py` 中的训练期版本 `_select_span` 逻辑相同。
+- 用法：由 `_prepare_val_batch` 使用；`datasets_pipeline/dataset.py` 中的训练期版本 `_select_span` 逻辑相同。
 - 行为：`backward` 以第 k 个中文段为锚点向右延伸连续中文段；`forward` 以 锚点为结尾向左延伸；`bidirectional` 向两侧延伸；未知方向抛出 `ValueError`。
 
 ### 批处理与加载器
@@ -203,7 +203,7 @@
 
 ## 4. `tokenizer/` — P2CTokenizer
 
-**功能：** 跨部门使用的三词表分词器：
+**功能：** 各阶段共用的三词表分词器：
 
 - **chinese_vocab** — post 模型的输出/目标空间（纯汉字）。
 - **context_vocab** — pre 模型的输入空间（汉字 + 标点 + 其他符号）； special token 追加在末尾。
@@ -211,7 +211,7 @@
 
 它还构建用于过滤 post 模型非法 logits 的拼音->汉字**可能性掩码**。
 
-**用法：** `P2CTokenizer.from_config("vocabs/config.yaml")`；被 `preprocessor.py`（过滤）、`dataset.py`（编码）、`tasks/train.py`（词表大小 + 掩码）、`demo.py` 和 `export` task 使用。
+**用法：** `P2CTokenizer.from_config("vocabs/config.yaml")`；被 `datasets_pipeline/preprocessor.py`（过滤）、`datasets_pipeline/dataset.py`（编码）、`tasks/train.py`（词表大小 + 掩码）、`demo.py` 和 `export` task 使用。
 
 ### `_read_vocab_tokens(path)`
 - 功能：读取 unigram 词表文件（每行一个 token）。
@@ -265,14 +265,14 @@
 
 行内写 `\n` 两个字面字符表示真正的换行 token（见 `_read_vocab_tokens`）。
 
-## 6. `dataset.py` — 训练数据层
+## 6. `datasets_pipeline/dataset.py` — 训练数据层
 
-**功能：** 训练期的数据表示：在线样本变换（片段选择 + 拼音增强）、NJT collate 函数、以及 MDS 训练集的流式数据集封装。它也复用了 `preprocessor.py` 的分段标签常量。
+**功能：** 训练期的数据表示：在线样本变换（片段选择 + 拼音增强）、NJT collate 函数、以及 MDS 训练集的流式数据集封装。它也复用了 `datasets_pipeline/preprocessor.py` 的分段标签常量。
 
 **用法：** 被 `tasks/train.py` 用于变换、collate、流式训练集和验证数据集加载。
 
 ### 常量
-`PAUSE_LABEL=0`、`CHINESE_LABEL=1`、`NON_CHINESE_LABEL=2` — 必须与 `preprocessor.py` 一致。拼音增强集合：`_COMP_CONSONANTS`（`zh/ch/sh`）、 `_ALL_INITIALS`（全部简拼声母）。
+`PAUSE_LABEL=0`、`CHINESE_LABEL=1`、`NON_CHINESE_LABEL=2` — 必须与 `datasets_pipeline/preprocessor.py` 一致。拼音增强集合：`_COMP_CONSONANTS`（`zh/ch/sh`）、 `_ALL_INITIALS`（全部简拼声母）。
 
 ### 拼音增强辅助函数
 
@@ -286,7 +286,7 @@
 - 行为：以概率 `drop_vowels` 对整句增强：每个既有声母又有韵母的音节，以 `vowels_droprate` 区间内均匀概率被替换为声母首字符（例如 `zhu -> z`）； 独立地以概率 `drop_last_vowel` 对最后一个音节做同样替换。
 
 #### `resolve_pinyin_list(pinyin_raw, heteronym_confusion_p=0.0)`
-- 功能：压平逐字读音列表（与 `preprocessor.py` 语义相同）。
+- 功能：压平逐字读音列表（与 `datasets_pipeline/preprocessor.py` 语义相同）。
 - 行为：默认取首读音；`heteronym_confusion_p > 0` 时可能随机取非首读音。
 
 ### 黄金序列片段选择

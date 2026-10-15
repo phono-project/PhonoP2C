@@ -1,28 +1,28 @@
-# Preprocess Department (en-US)
+# Data preprocessing
 
-## 1. Department Overview
+## 1. Overview
 
-The preprocess department turns raw text corpora into model-ready samples consumed by the train department. Its inputs are raw corpus files (JSONL, plain text, parquet) and vocabulary definition files; its outputs are:
+The preprocessing pipeline turns raw text corpora into model-ready samples consumed by the training pipeline. Its inputs are raw corpus files (JSONL, plain text, parquet) and vocabulary definition files; its outputs are:
 
-- `datasets/pretrain_v1/train` — MDS (MosaicML StreamingDataset) training split, sharded and compressed (zstd), each sample holding `text_list`, `pinyin_list` (nested per-character readings, JSON), and `labels`.
-- `datasets/pretrain_v1/val` — HF Arrow validation split with `prefix` / `suffix` / `pinyin` materialized per sample.
-- Intermediate artifacts `datasets/pretrain_v1/train_original` and `datasets/pretrain_v1/val_original`.
+- `datasets/pretrain_v2/train` — MDS (MosaicML StreamingDataset) training split, sharded and compressed (zstd), each sample holding `text_list`, `pinyin_list` (nested per-character readings, JSON), and `labels`.
+- `datasets/pretrain_v2/val` — HF Arrow validation split with `prefix` / `suffix` / `pinyin` materialized per sample.
+- Intermediate artifacts `datasets/pretrain_v2/train_original` and `datasets/pretrain_v2/val_original`.
 
-The department comprises:
+Related components:
 
 | Component | File | Role |
 |---|---|---|
 | Corpus subsetter | `tools/subset.py` | Extract a random subset of a large corpus into parquet |
-| Main pipeline | `preprocessor.py` | Normalize, segment, sample, annotate pinyin, write train/val datasets |
+| Main pipeline | `datasets_pipeline/preprocessor.py` | Normalize, segment, sample, annotate pinyin, write train/val datasets |
 | Tokenizer | `tokenizer/` | Three-vocabulary tokenizer; encoding/decoding; pinyin->Chinese possibility map |
 | Vocabulary assets | `vocabs/` | chinese_vocab.txt, context_vocab.txt, pinyin_vocab.txt, config.yaml |
-| Data layer for training | `dataset.py` | Online transforms (span selection, pinyin augmentation), NJT collate, streaming dataset |
+| Data layer for training | `datasets_pipeline/dataset.py` | Online transforms (span selection, pinyin augmentation), NJT collate, streaming dataset |
 
-`dataset.py` is described here because it is the data-representation layer; the train department consumes it (see `train.md`).
+`datasets_pipeline/dataset.py` is described here because it is the data-representation layer; the training pipeline consumes it (see `train.md`).
 
 ## 2. `tools/subset.py` — Corpus Subset Extractor
 
-**Functionality:** A standalone helper that extracts a random subset of an existing dataset (HF `save_to_disk` directory or parquet file/directory) and saves it as parquet shards. Used to build smaller working corpora, e.g. the fineweb subset consumed by `preprocessor.py`.
+**Functionality:** A standalone helper that extracts a random subset of an existing dataset (HF `save_to_disk` directory or parquet file/directory) and saves it as parquet shards. Used to build smaller working corpora, e.g. the fineweb subset consumed by `datasets_pipeline/preprocessor.py`.
 
 **Usage:** Run directly: `python tools/subset.py`. Configuration is via module constants: `INPUT_PATH`, `OUTPUT_PATH`, `INPUT_FORMAT` (`"hf"` or `"parquet"`), `SUBSET_SIZE` (fraction or absolute row count), `SEED` (default 114514), `NUM_SHARDS` (default 20).
 
@@ -51,14 +51,14 @@ The department comprises:
 #### `main()`
 - Functionality: orchestrates load -> subset -> save and prints source/subset row counts.
 
-## 3. `preprocessor.py` — Main Preprocessing Pipeline
+## 3. `datasets_pipeline/preprocessor.py` — Main Preprocessing Pipeline
 
 **Functionality:** The core preprocessing pipeline. It normalizes raw text, segments it into Chinese / pause-punctuation / non-Chinese runs, slices segments into samples of bounded length, computes nested per-character pinyin for the Chinese segments, splits the result into train/val, and writes the train split as MDS (in parallel) and the val split as HF Arrow.
 
 **Usage:** CLI with two flags:
 
-- `python preprocessor.py --preprocess` — runs the full pipeline (all sources -> concatenation -> character count -> train/val split -> MDS train -> Arrow val-original).
-- `python preprocessor.py --generate_val` — reads `val_original` and materializes a prepared val dataset (`prefix`/`suffix`/`pinyin` columns).
+- `pixi run python -m datasets_pipeline.preprocessor --preprocess` — runs the full pipeline (all sources -> concatenation -> character count -> train/val split -> MDS train -> Arrow val-original).
+- `pixi run python -m datasets_pipeline.preprocessor --generate_val` — reads `val_original` and materializes a prepared val dataset (`prefix`/`suffix`/`pinyin` columns).
 
 The tokenizer is built from `vocabs/config.yaml` (`P2CTokenizer.from_config`).
 
@@ -69,7 +69,7 @@ The tokenizer is built from `vocabs/config.yaml` (`P2CTokenizer.from_config`).
 - Split/output: `SPLIT_RATIO=0.995`, train/val/original output directories, `NUM_VAL_SHARDS=1`, `NUM_ORIGIN_SHARDS=15`, `SHUFFLE_SEED=114514`, `NUM_PROC=15`, `BATCH_SIZE=8`.
 - MDS: `MDS_COMPRESSION="zstd"`, `MDS_SIZE_LIMIT=1<<28` (~256 MB/shard), columns `text_list: json`, `pinyin_list: str`, `labels: json`.
 - Val augmentation constants: `DROP_VOWELS=0.2`, `DROP_LAST_VOWEL=0.3`, `VOWELS_DROPRATE_MIN=0.5`, `VOWELS_DROPRATE_MAX=1.0`, `HETERONYM_CONFUSION=0.1`, `NO_CONTEXT_PROB=0.2`, `FORWARD_RATIO=0.0`.
-- Segment labels: `PAUSE_LABEL=0`, `CHINESE_LABEL=1`, `NON_CHINESE_LABEL=2` (must match `dataset.py`).
+- Segment labels: `PAUSE_LABEL=0`, `CHINESE_LABEL=1`, `NON_CHINESE_LABEL=2` (must match `datasets_pipeline/dataset.py`).
 
 ### Helper functions
 
@@ -98,7 +98,7 @@ The tokenizer is built from `vocabs/config.yaml` (`P2CTokenizer.from_config`).
 
 #### `resolve_pinyin_list(pinyin_raw, heteronym_confusion_p=0.0)`
 - Functionality: flattens per-character reading lists into a single reading each.
-- Usage: used by val augmentation and (identically named) in `dataset.py` for training.
+- Usage: used by val augmentation and (identically named) in `datasets_pipeline/dataset.py` for training.
 - Behavior: picks the first (most likely) reading per char; when `heteronym_confusion_p > 0` and a char has multiple readings, it randomly picks a non-first reading with that probability (training-only noise).
 
 #### `build_val_pinyin(pinyin_flat_readings)`
@@ -141,7 +141,7 @@ The tokenizer is built from `vocabs/config.yaml` (`P2CTokenizer.from_config`).
 
 #### `select_span(labels, k, direction="backward")`
 - Functionality: maps a 1-indexed choice `k` of Chinese segment to `(sel, end, chinese_offset)`: `prefix = segments[0:sel]`, `suffix = segments[sel:end]` (consecutive Chinese), and the pinyin slice `[chinese_offset : chinese_offset + (end - sel)]`.
-- Usage: used by `_prepare_val_batch`; the training-time variant `_select_span` in `dataset.py` is identical in logic.
+- Usage: used by `_prepare_val_batch`; the training-time variant `_select_span` in `datasets_pipeline/dataset.py` is identical in logic.
 - Behavior: `backward` anchors at the k-th Chinese segment and extends rightward over consecutive Chinese segments; `forward` anchors at the end and extends leftward; `bidirectional` extends both ways; raises `ValueError` for unknown directions.
 
 ### Batch processors and loaders
@@ -203,15 +203,15 @@ The tokenizer is built from `vocabs/config.yaml` (`P2CTokenizer.from_config`).
 
 ## 4. `tokenizer/` — P2CTokenizer
 
-**Functionality:** The three-vocabulary tokenizer used across all departments:
+**Functionality:** The three-vocabulary tokenizer used across the pipeline:
 
 - **chinese_vocab** — the output/target space of the post model (pure Chinese characters).
 - **context_vocab** — the input space of the pre model (Chinese + punctuation + other symbols); special tokens are appended at its end.
 - **pinyin_vocab** — the input space of the post model (pinyin syllables).
 
-It also builds the pinyin->Chinese **possibility map** used to mask impossible post-model logits.
+It also builds the pinyin->Chinese **possibility map** used to mask invalid Chinese decoder outputs.
 
-**Usage:** `P2CTokenizer.from_config("vocabs/config.yaml")`; in `preprocessor.py` (filtering), `dataset.py` (encoding), `tasks/train.py` (sizes + mask), `demo.py`, and the `export` task.
+**Usage:** `P2CTokenizer.from_config("vocabs/config.yaml")`; in `datasets_pipeline/preprocessor.py` (filtering), `datasets_pipeline/dataset.py` (encoding), `tasks/train.py` (sizes + mask), `demo.py`, and the `export` task.
 
 ### `_read_vocab_tokens(path)`
 - Functionality: reads a unigram vocab file (one token per line).
@@ -265,14 +265,14 @@ It also builds the pinyin->Chinese **possibility map** used to mask impossible p
 
 The `\n` literal in a line encodes a real newline token (see `_read_vocab_tokens`).
 
-## 6. `dataset.py` — Data Layer for Training
+## 6. `datasets_pipeline/dataset.py` — Data Layer for Training
 
-**Functionality:** The training-time data representation: online sample transforms (span selection + pinyin augmentation), an NJT collate function, and a streaming dataset wrapper over the MDS training split. It also reproduces the segmentation label constants used by `preprocessor.py`.
+**Functionality:** The training-time data representation: online sample transforms (span selection + pinyin augmentation), an NJT collate function, and a streaming dataset wrapper over the MDS training split. It also reproduces the segmentation label constants used by `datasets_pipeline/preprocessor.py`.
 
 **Usage:** Imported by `tasks/train.py` for transforms, collate, streaming datasets, and validation dataset loading.
 
 ### Constants
-`PAUSE_LABEL=0`, `CHINESE_LABEL=1`, `NON_CHINESE_LABEL=2` — must match `preprocessor.py`. Pinyin-augmentation sets: `_COMP_CONSONANTS` (`zh/ch/sh`), `_ALL_INITIALS` (all simple initials).
+`PAUSE_LABEL=0`, `CHINESE_LABEL=1`, `NON_CHINESE_LABEL=2` — must match `datasets_pipeline/preprocessor.py`. Pinyin-augmentation sets: `_COMP_CONSONANTS` (`zh/ch/sh`), `_ALL_INITIALS` (all simple initials).
 
 ### Pinyin augmentation helpers
 
@@ -286,7 +286,7 @@ The `\n` literal in a line encodes a real newline token (see `_read_vocab_tokens
 - Behavior: with probability `drop_vowels` the whole sentence is augmented: each syllable with both an initial and a final is replaced by its initial's first character with probability uniform in `vowels_droprate` (e.g. `zhu -> z`); independently, with probability `drop_last_vowel` the last syllable is reduced the same way.
 
 #### `resolve_pinyin_list(pinyin_raw, heteronym_confusion_p=0.0)`
-- Functionality: flatten per-char reading lists (same semantics as in `preprocessor.py`).
+- Functionality: flatten per-char reading lists (same semantics as in `datasets_pipeline/preprocessor.py`).
 - Behavior: picks the first reading by default; with `heteronym_confusion_p > 0` may randomly pick a non-first reading.
 
 ### Golden-sequence span choice

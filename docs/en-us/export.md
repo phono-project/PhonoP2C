@@ -1,8 +1,8 @@
-# Export & Inference Department (en-US)
+# Export and inference
 
-## 1. Department Overview
+## 1. Overview
 
-This department covers two post-training operations:
+The following operations are available after training:
 
 - `export/` implements the Hydra task that exports the pre and post models to ExecuTorch `.pte` programs.
 - `demo.py` runs greedy or beam-search inference from a PyTorch checkpoint.
