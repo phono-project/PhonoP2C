@@ -400,6 +400,7 @@ def run_export(task_cfg: DictConfig) -> None:
         "current_seqlen": dummy_pre_cache_pos,
         "use_custom_ops": True,
         "return_logits": False,
+        "cache_positions": torch.arange(dummy_current_seqlen + dummy_new_prefix_len),
     }
     new_len_dim = Dim("new_prefix_len", min=1, max=pre_cfg.max_seqlen)
     pre1_dynamic_shapes = {
@@ -408,6 +409,7 @@ def run_export(task_cfg: DictConfig) -> None:
         "current_seqlen": None,
         "use_custom_ops": None,
         "return_logits": None,
+        "cache_positions": {0: Dim("prefill_window", min=1, max=pre_cfg.max_seqlen)},
     }
     exported_pre1 = torch.export.export(
         pre_model,
@@ -453,6 +455,7 @@ def run_export(task_cfg: DictConfig) -> None:
         "cross_q_pos_start": dummy_cross_q_pos_start,
         "logits_candidate_ids": dummy_candidate_ids,
         "use_custom_ops": True,
+        "cache_positions": torch.arange(dummy_current_seqlen + 1),
     }
     candidate_dim = Dim("candidate_width", min=1, max=candidate_width)
     pre2_dynamic_shapes = {
@@ -466,6 +469,7 @@ def run_export(task_cfg: DictConfig) -> None:
         "cross_q_pos_start": None,
         "logits_candidate_ids": {0: candidate_dim},
         "use_custom_ops": None,
+        "cache_positions": {0: Dim("decode_window", min=1, max=pre_cfg.max_seqlen)},
     }
     exported_pre2 = torch.export.export(
         pre_model,
