@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn.functional as F
+import pytest
 
 
 def _njt(id_lists):
@@ -400,6 +401,40 @@ def test_export_with_custom_ops(tiny_models):
 # --------------------------------------------------------------------------
 # Pass-2 self-attn == manual causal attention over [prefix, suffix] (B=1)
 # --------------------------------------------------------------------------
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("before,chunk", [(0, 1), (13, 5), (63, 1)])
+@pytest.mark.parametrize("exact_window", [False, True])
+def test_export_cache_window_matches_valid_prefix_with_poisoned_future(tiny_models, batch, before, chunk, exact_window):
+    from model.utils import apply_rotary_pos_emb
+
+    pre, _, cfg, _ = tiny_models
+    layer = pre.layers[0]["mhsa"]
+    heads, dim = cfg.mhsa_heads, cfg.attn_dim // cfg.mhsa_heads
+    hidden = torch.randn(batch, chunk, cfg.model_dim)
+    cache = torch.randn(1, 2, batch, cfg.max_seqlen, heads, dim)
+    end = before + chunk
+    cache[:, :, :, end:] = float("nan")
+    q = layer.q_proj(hidden).view(batch, chunk, heads, dim)
+    k, v = layer.kv_proj(hidden).chunk(2, dim=-1)
+    expected = cache.clone()
+    expected[0, 0, :, before:end] = k.reshape(batch, chunk, heads, dim)
+    expected[0, 1, :, before:end] = v.reshape(batch, chunk, heads, dim)
+    positions = torch.arange(before, end)
+    keys = torch.arange(end)
+    q = apply_rotary_pos_emb(q, *layer.rotary(positions)).transpose(1, 2)
+    k = apply_rotary_pos_emb(expected[0, 0, :, :end], *layer.rotary(keys)).transpose(1, 2)
+    v = expected[0, 1, :, :end].transpose(1, 2)
+    reference = F.scaled_dot_product_attention(q, k, v, attn_mask=keys[None, :] <= positions[:, None])
+    reference = layer.out_proj(reference.transpose(1, 2).reshape(batch, chunk, cfg.attn_dim))
+    start = torch.tensor([before])
+    context = layer.cached_attention_context(hidden, start, torch.arange(end if exact_window else cfg.max_seqlen))
+    actual, updated = layer(hidden, kv_cache_full=cache, cache_pos=start,
+                            layer_idx=0, use_custom_ops=True, cache_context=context)
+    torch.testing.assert_close(actual, reference, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(updated[:, :, :, :end], expected[:, :, :, :end])
+    assert torch.isnan(updated[:, :, :, end:]).all()
+
+
 def test_pass2_self_attn_matches_reference(tiny_models):
     from model.attn import MHSALayer
     from model.utils import apply_rotary_pos_emb

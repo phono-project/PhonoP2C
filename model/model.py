@@ -163,7 +163,7 @@ class PhonoP2CPreModel(PreTrainedModel):
                 post_position_offset=None,
                 cross_q_pos_start=None,
                 use_custom_ops=False,
-                return_logits=True):
+                return_logits=True, cache_positions=None):
         """Decoder forward.
 
         NJT path (``offsets`` given):
@@ -273,6 +273,10 @@ class PhonoP2CPreModel(PreTrainedModel):
             cross_q_start = cross_q_pos_start if (using_cross and cross_q_pos_start is not None) else 0
             kv_pos_offset = post_position_offset if using_cross else None
 
+            cache_context = None
+            if using_cache and use_custom_ops:
+                cache_context = self.layers[0]["mhsa"].cached_attention_context(
+                    hidden, current_seqlen, cache_positions)
             plain_past_kv = []
             for layer_idx, layer in enumerate(self.layers):
                 residual = hidden
@@ -284,6 +288,7 @@ class PhonoP2CPreModel(PreTrainedModel):
                         cache_pos=current_seqlen,
                         layer_idx=layer_idx,
                         use_custom_ops=use_custom_ops,
+                        cache_context=cache_context,
                     )
                 else:
                     hidden, kv = layer["mhsa"](

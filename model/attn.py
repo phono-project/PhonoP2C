@@ -28,7 +28,7 @@ from model.utils import (
     offsets_from_lens,
     scaled_dot_product_attention_njt,
 )
-from model.custom_ops import update_mhsa_kv
+from model.custom_ops import read_mhsa_kv, update_mhsa_kv
 
 
 class MHSALayer(nn.Module):
@@ -55,11 +55,23 @@ class MHSALayer(nn.Module):
         k = apply_rotary_pos_emb(k.unsqueeze(0), cos, sin)
         return q.squeeze(0), k.squeeze(0)
 
+    def cached_attention_context(self, hidden, cache_pos, keys=None):
+        """Shared RoPE tables and masks for the bounded export cache window."""
+        if keys is None:
+            keys = torch.arange(self.max_seqlen, device=hidden.device, dtype=torch.long)
+        queries = torch.arange(hidden.shape[1], device=hidden.device) + cache_pos[0]
+        k_cos, k_sin = self.rotary(keys)
+        # Gather query angles from the same table, once for every decoder
+        # layer. No repeated batch positions or per-layer trig over history.
+        q_cos, q_sin = F.embedding(queries, k_cos), F.embedding(queries, k_sin)
+        causal = keys.unsqueeze(0) <= queries.unsqueeze(1)
+        return q_cos, q_sin, k_cos, k_sin, causal, keys
+
     def forward(self, hidden, offsets=None, is_causal=True, kv_cache_full=None,
                 cache_pos=None, layer_idx=None, position_ids=None, past_kv=None,
                 return_kv=False, min_seqlen=None, max_seqlen=None,
                 use_custom_ops=False, prefix_lens=None,
-                min_seqlen_full=None, max_seqlen_full=None):
+                min_seqlen_full=None, max_seqlen_full=None, cache_context=None):
         """Self-attention forward.
 
         Args:
@@ -195,32 +207,17 @@ class MHSALayer(nn.Module):
                     torch._check(pos >= 0)
                     torch._check(total_kv <= self.max_seqlen)
                     kv_cache_full = update_mhsa_kv(kv_cache_full, k, v, pos, layer_idx)
-                    k_cache = kv_cache_full[layer_idx, 0]
-                    v_cache = kv_cache_full[layer_idx, 1]
-                    valid_k = torch.narrow(k_cache, dim=1, start=0, length=total_kv)
-                    valid_v = torch.narrow(v_cache, dim=1, start=0, length=total_kv)
-                    B_c, total_kv, _, _ = valid_k.shape
-
-                    position_ids = torch.arange(total_kv, device=hidden.device, dtype=torch.long).repeat(B_c)
-                    cos, sin = self.rotary(position_ids)
-
-                    q_pos = torch.arange(pos, pos + S, device=hidden.device, dtype=torch.long)
-                    q_cos, q_sin = self.rotary(q_pos)
-                    q = apply_rotary_pos_emb(q, q_cos, q_sin)
-
-                    valid_k_flat = valid_k.reshape(B_c * total_kv, self.num_heads, self.head_dim)
-                    valid_k_flat = apply_rotary_pos_emb(valid_k_flat.unsqueeze(0), cos, sin)
-                    valid_k = valid_k_flat.squeeze(0).reshape(B_c, total_kv, self.num_heads, self.head_dim)
-
-                    q = q.transpose(1, 2)
-                    valid_k = valid_k.transpose(1, 2)
-                    valid_v = valid_v.transpose(1, 2)
-
-                    torch._check(position_ids.shape[0] > 0)
-
-                    q_pos = torch.arange(S, device=hidden.device) + cache_pos[0]
-                    k_pos = torch.arange(total_kv, device=hidden.device)
-                    attn_mask = k_pos.unsqueeze(0) <= q_pos.unsqueeze(1)
+                    # Keep the attention window shape bounded by the package
+                    # contract. A data-dependent narrow creates unbacked sizes
+                    # that XNNPACK cannot delegate. Read only the valid prefix
+                    # and zero the bounded tail, including stale NaNs.
+                    if cache_context is None:
+                        cache_context = self.cached_attention_context(hidden, cache_pos)
+                    q_cos, q_sin, k_cos, k_sin, attn_mask, keys = cache_context
+                    k_cache, v_cache = read_mhsa_kv(kv_cache_full, total_kv, layer_idx, keys)
+                    q = apply_rotary_pos_emb(q, q_cos, q_sin).transpose(1, 2)
+                    valid_k = apply_rotary_pos_emb(k_cache, k_cos, k_sin).transpose(1, 2)
+                    valid_v = v_cache.transpose(1, 2)
 
                     out = F.scaled_dot_product_attention(
                         q, valid_k, valid_v, attn_mask=attn_mask, is_causal=False

@@ -133,6 +133,44 @@ def update_mhsa_kv(cache, k_val, v_val, start_pos, layer_idx):
     return torch.ops.phono.update_mhsa_kv(cache, k_val, v_val, start_pos, layer_idx)
 
 
+# Materialize a bounded window for delegated attention, without reading dirty
+# future slots or exporting data-dependent tensor shapes.
+_lib.define("read_mhsa_kv(Tensor cache, SymInt end_pos, SymInt layer_idx, Tensor positions) -> (Tensor, Tensor)")
+_lib.define("read_mhsa_kv.out(Tensor cache, SymInt end_pos, SymInt layer_idx, Tensor positions, *, Tensor(a!) out0, Tensor(b!) out1) -> (Tensor(a!), Tensor(b!))")
+
+
+@torch.library.impl(_lib, "read_mhsa_kv", "CPU")
+def _read_mhsa_kv_impl(cache, end_pos, layer_idx, positions):
+    shape = (cache.shape[2], positions.numel(), cache.shape[4], cache.shape[5])
+    k, v = cache.new_zeros(shape), cache.new_zeros(shape)
+    k[:, :end_pos].copy_(cache[layer_idx, 0, :, :end_pos])
+    v[:, :end_pos].copy_(cache[layer_idx, 1, :, :end_pos])
+    return k, v
+
+
+@torch.library.impl(_lib, "read_mhsa_kv.out", "CPU")
+def _read_mhsa_kv_out_impl(cache, end_pos, layer_idx, positions, *, out0, out1):
+    k, v = _read_mhsa_kv_impl(cache, end_pos, layer_idx, positions)
+    out0.copy_(k)
+    out1.copy_(v)
+    return out0, out1
+
+
+@torch.library.register_fake("phono::read_mhsa_kv")
+def _read_mhsa_kv_fake(cache, end_pos, layer_idx, positions):
+    shape = (cache.shape[2], positions.numel(), cache.shape[4], cache.shape[5])
+    return cache.new_empty(shape), cache.new_empty(shape)
+
+
+@torch.library.register_fake("phono::read_mhsa_kv.out")
+def _read_mhsa_kv_out_fake(cache, end_pos, layer_idx, positions, *, out0, out1):
+    return out0, out1
+
+
+def read_mhsa_kv(cache, end_pos, layer_idx, positions):
+    return torch.ops.phono.read_mhsa_kv(cache, end_pos, layer_idx, positions)
+
+
 def update_mhsa_kv_standard(cache, k_val, v_val, start_pos, layer_idx):
     """Pure-PyTorch equivalent of ``update_mhsa_kv`` (no custom op).
 
