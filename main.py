@@ -48,6 +48,7 @@ def main(cfg: DictConfig) -> None:
             torch.cuda.manual_seed(seed)
 
     torch.set_float32_matmul_precision('high')
+    torch._dynamo.config.specialize_float = True
 
     # Currently, FX graph cache is not supported when using Nested Tensor.
     torch._inductor.config.fx_graph_cache = False
