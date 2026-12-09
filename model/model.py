@@ -39,6 +39,7 @@ from transformers import PreTrainedModel
 
 from model.config import PreModelConfig, PostModelConfig
 from model.attn import MHSALayer, MHCALayer
+from model.convnext import ConvNeXtV2Block1d
 from model.ffn import SwiGLU
 from model.moe import MoE_EC_FFN
 from model.utils import (
@@ -356,6 +357,9 @@ class PhonoP2CPostModel(PreTrainedModel):
 
         self.layers = nn.ModuleList([])
         for block in config.layers:
+            if block["type"] == "convnext_v2_1d":
+                self.layers.append(ConvNeXtV2Block1d(dim, block["ffn_dim"], block["kernel_sizes"]))
+                continue
             layer_mods = {
                 "mhsa": MHSALayer(dim, config.attn_dim, config.mhsa_heads, config.rope_theta, config.max_seqlen),
                 "norm1": nn.RMSNorm(dim),
@@ -420,6 +424,43 @@ class PhonoP2CPostModel(PreTrainedModel):
         self.logits_candidate_mask = valid
         self.sparse_logits = True
 
+    def _forward_jagged(self, hidden, offsets, min_seqlen, max_seqlen):
+        positions = None
+        valid = None
+        is_padded = False
+        for layer in self.layers:
+            if isinstance(layer, ConvNeXtV2Block1d):
+                if valid is None:
+                    # Build the two layout maps once. Invalid positions read a
+                    # zero sentinel, and unpacking preserves the original order.
+                    lengths = offsets[1:] - offsets[:-1]
+                    width = max_seqlen if max_seqlen is not None else int(lengths.max().item())
+                    columns = torch.arange(width, device=hidden.device)
+                    valid = columns[None, :] < lengths[:, None]
+                    gather = (offsets[:-1, None] + columns).masked_fill(~valid, hidden.size(0))
+                    tokens = torch.arange(hidden.size(0), device=hidden.device)
+                    rows = torch.searchsorted(offsets[1:].contiguous(), tokens, right=True)
+                    local_columns = tokens - offsets[rows]
+                if not is_padded:
+                    hidden = F.pad(hidden, (0, 0, 0, 1))[gather]
+                    is_padded = True
+                if self.gradient_checkpointing:
+                    hidden = _layer_checkpoint(layer, hidden, valid)
+                else:
+                    hidden = layer(hidden, valid)
+            else:
+                if is_padded:
+                    hidden = hidden[rows, local_columns]
+                    is_padded = False
+                if positions is None:
+                    positions = make_local_position_ids(offsets)
+                args = (layer, hidden, offsets, positions, min_seqlen, max_seqlen)
+                if self.gradient_checkpointing:
+                    hidden = _layer_checkpoint(self._checkpoint_encoder_layer, *args)
+                else:
+                    hidden = self._checkpoint_encoder_layer(*args)
+        return hidden[rows, local_columns] if is_padded else hidden
+
     def forward(self, input_ids, input_offsets=None, min_seqlen=None, max_seqlen=None):
         """Encode a pinyin sequence; return hidden states and the logits mask.
 
@@ -428,20 +469,7 @@ class PhonoP2CPostModel(PreTrainedModel):
         """
         if input_offsets is not None:
             flat_ids = input_ids
-            hidden = self.embed(flat_ids)
-            position_ids = make_local_position_ids(input_offsets)
-
-            for layer in self.layers:
-                if self.gradient_checkpointing:
-                    hidden = _layer_checkpoint(
-                        self._checkpoint_encoder_layer, layer, hidden,
-                        input_offsets, position_ids, min_seqlen, max_seqlen,
-                    )
-                else:
-                    hidden = self._checkpoint_encoder_layer(
-                        layer, hidden, input_offsets, position_ids, min_seqlen, max_seqlen
-                    )
-
+            hidden = self._forward_jagged(self.embed(flat_ids), input_offsets, min_seqlen, max_seqlen)
             hidden = self.final_norm(hidden)
             if self.sparse_logits:
                 return (hidden, self.logits_candidate_ids[flat_ids],
@@ -452,6 +480,9 @@ class PhonoP2CPostModel(PreTrainedModel):
             hidden = self.embed(input_ids)
 
             for layer in self.layers:
+                if isinstance(layer, ConvNeXtV2Block1d):
+                    hidden = layer(hidden)
+                    continue
                 residual = hidden
                 hidden = layer["norm1"](hidden)
                 hidden, _ = layer["mhsa"](hidden, is_causal=False)

@@ -32,15 +32,31 @@ def _resolve_layers(layers, mhsa_layers, default_count, ffn_common_dim, block_ty
 
     resolved = []
     for idx, layer in enumerate(layers):
-        if not isinstance(layer, dict) or layer.keys() - {"type", "ffn_dim"}:
-            raise ValueError(f"layers[{idx}] must be a mapping with optional type and ffn_dim")
+        if not isinstance(layer, dict):
+            raise ValueError(f"layers[{idx}] must be a mapping")
         kind = layer.get("type", block_type)
-        if kind != block_type:
-            raise ValueError(f"layers[{idx}].type {kind!r} is unsupported; expected {block_type!r}")
+        conv = block_type == "mhsa" and kind == "convnext_v2_1d"
+        if kind != block_type and not conv:
+            raise ValueError(f"layers[{idx}].type {kind!r} is unsupported")
+        allowed = {"type", "ffn_dim"}
+        if conv:
+            allowed.update(("kernel_size", "kernel_sizes"))
+        if layer.keys() - allowed:
+            raise ValueError(f"layers[{idx}] has unsupported keys: {sorted(layer.keys() - allowed)}")
         ffn_dim = layer.get("ffn_dim", ffn_common_dim)
         if type(ffn_dim) is not int or ffn_dim <= 0:
             raise ValueError(f"layers[{idx}].ffn_dim must be a positive integer")
-        resolved.append({"type": kind, "ffn_dim": ffn_dim})
+        block = {"type": kind, "ffn_dim": ffn_dim}
+        if conv:
+            if "kernel_size" in layer and "kernel_sizes" in layer:
+                raise ValueError(f"layers[{idx}] must specify only one of kernel_size and kernel_sizes")
+            kernels = layer.get("kernel_sizes", [layer.get("kernel_size", 3)])
+            if not isinstance(kernels, list) or not kernels or any(
+                type(k) is not int or k <= 0 or k % 2 == 0 for k in kernels
+            ):
+                raise ValueError(f"layers[{idx}] kernel sizes must be positive odd integers")
+            block["kernel_sizes"] = list(kernels)
+        resolved.append(block)
     return resolved
 
 
@@ -110,6 +126,12 @@ class PostModelConfig(PretrainedConfig):
         self.rope_theta = rope_theta
         self.max_seqlen = max_seqlen
         self.layers = _resolve_layers(layers, mhsa_layers, 12, ffn_common_dim, "mhsa")
+        for block in self.layers:
+            if block["type"] == "convnext_v2_1d":
+                if len(block["kernel_sizes"]) > model_dim:
+                    raise ValueError("each convolution kernel must receive at least one channel")
+                if use_moe_ffn:
+                    raise ValueError("convnext_v2_1d cannot be combined with use_moe_ffn")
         self.mhsa_layers = len(self.layers)
         self.mhsa_heads = mhsa_heads
         self.use_moe_ffn = use_moe_ffn

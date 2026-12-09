@@ -37,6 +37,7 @@ from datasets_pipeline import (
     P2CStreamingDataset,
 )
 from model.config import build_configs_from_dict
+from model.convnext import ConvNeXtV2Block1d
 from model.model import PhonoP2CPreModel, PhonoP2CPostModel
 from model.wrapper import PhonoP2CTrainWrapper
 from model.beam_search import beam_search_batch
@@ -304,14 +305,14 @@ class Trainer:
         def get_optimizer_params(model, weight_decay):
             decay = set()
             no_decay = set()
-            whitelist_weight_modules = (torch.nn.Linear, )
+            whitelist_weight_modules = (torch.nn.Linear, torch.nn.Conv1d)
             blacklist_weight_modules = (torch.nn.LayerNorm, torch.nn.RMSNorm, torch.nn.Embedding)
 
             for mn, m in model.named_modules():
                 for pn, p in m.named_parameters():
                     fpn = f"{mn}.{pn}" if mn else pn
 
-                    if pn.endswith('bias'):
+                    if pn.endswith('bias') or (pn == "grn_scale" and isinstance(m, ConvNeXtV2Block1d)):
                         no_decay.add(fpn)
                     elif pn.endswith('weight') and isinstance(m, whitelist_weight_modules):
                         decay.add(fpn)
