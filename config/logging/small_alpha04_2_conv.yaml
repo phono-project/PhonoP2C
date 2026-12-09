@@ -1,0 +1,9 @@
+train:
+  log_with_wandb: true
+  project_name: "PhonoP2C"
+  run_name: "V2.1-Small-Alpha-04-2-Conv"
+  notes: "Alpha 04-1 decoder with two ConvNeXt V2 1D encoder blocks, kernels 3 and 5."
+  checkpoint_dir: "./checkpoints/v2_1-small-alpha04-2-conv"
+  histogram_interval: 10000
+  val_interval: 5000
+  save_interval: 1

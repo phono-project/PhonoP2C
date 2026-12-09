@@ -30,7 +30,9 @@ pixi run test
 
 训练时 float8 加速与部署 W8A8 量化是不同阶段，不能互相替代说明。导出与校准参见 [export.md](export.md)。
 
-模型 YAML 的 `layers` 按执行顺序列出完整的块，列表长度决定块数。`{}` 使用该模型的默认块类型和 `ffn_common_dim`，也可以用 `{ffn_dim: 3072}` 覆盖单块的 FFN 宽度。`attn_config` 为同一个模型的所有块提供注意力配置。当前块类型是 pre 的 `decoder` 和 post 的 `mhsa`。旧 YAML 的 `mhsa_layers` 和平铺注意力字段仍可读取。
+模型 YAML 的 `layers` 按执行顺序列出完整的块，列表长度决定块数。`{}` 使用该模型的默认块类型和 `ffn_common_dim`，也可以用 `{ffn_dim: 3072}` 覆盖单块的 FFN 宽度。`attn_config` 为同一个模型的所有注意力块提供配置。默认块类型是 pre 的 `decoder` 和 post 的 `mhsa`。旧 YAML 的 `mhsa_layers` 和平铺注意力字段仍可读取。
+
+post 也支持 `convnext_v2_1d`，可与 `mhsa` 混用。`kernel_size` 指定单个奇数卷积核，`kernel_sizes` 则把通道近似均分给多个尺度。卷积使用双向补零并保留音节数，GRN 只统计每条序列自己的有效音节。示例见 [small_scheme2_conv.yaml](../../config/model/small_scheme2_conv.yaml)。
 
 ## 两遍前向与缓存契约
 

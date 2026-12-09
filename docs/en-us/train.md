@@ -30,7 +30,9 @@ Configuration files remain authoritative. At this documentation revision:
 
 Float8 training acceleration and W8A8 deployment quantization are separate stages. See [export.md](export.md) for export and calibration.
 
-In model YAML, `layers` lists complete blocks in execution order and determines the block count. An empty mapping (`{}`) uses the model's default block type and `ffn_common_dim`. Use `{ffn_dim: 3072}` to change the FFN width of one block. All blocks in a model share its `attn_config` settings. The supported types are `decoder` for pre and `mhsa` for post. Older YAML with `mhsa_layers` and flat attention fields remains supported.
+In model YAML, `layers` lists complete blocks in execution order and determines the block count. An empty mapping (`{}`) uses the model's default block type and `ffn_common_dim`. Use `{ffn_dim: 3072}` to change the FFN width of one block. Attention blocks in a model share its `attn_config` settings. The default types are `decoder` for pre and `mhsa` for post. Older YAML with `mhsa_layers` and flat attention fields remains supported.
+
+Post also accepts `convnext_v2_1d` blocks alongside `mhsa`. Use `kernel_size` for a single odd kernel or `kernel_sizes` to split channels approximately evenly among multiple scales. Symmetric zero padding preserves the syllable count, and GRN uses only valid syllables from the same sequence. See [small_scheme2_conv.yaml](../../config/model/small_scheme2_conv.yaml) for an example.
 
 ## Two passes and the cache contract
 
