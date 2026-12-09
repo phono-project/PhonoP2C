@@ -30,6 +30,8 @@ pixi run test
 
 训练时 float8 加速与部署 W8A8 量化是不同阶段，不能互相替代说明。导出与校准参见 [export.md](export.md)。
 
+模型 YAML 的 `layers` 按执行顺序列出完整的块，列表长度决定块数。`{}` 使用该模型的默认块类型和 `ffn_common_dim`，也可以用 `{ffn_dim: 3072}` 覆盖单块的 FFN 宽度。`attn_config` 为同一个模型的所有块提供注意力配置。当前块类型是 pre 的 `decoder` 和 post 的 `mhsa`。旧 YAML 的 `mhsa_layers` 和平铺注意力字段仍可读取。
+
 ## 两遍前向与缓存契约
 
 [pre 模型](../../model/model.py)是中文因果解码器：自注意力后可交叉关注拼音编码器，再经过 FFN；最终 `lm_proj` 输出汉字 logits。[post 模型](../../model/model.py)是双向拼音编码器，返回隐藏状态与逐位置合法字掩码，不输出汉字 logits，也不交叉关注 pre。

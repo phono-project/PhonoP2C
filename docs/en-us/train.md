@@ -30,6 +30,8 @@ Configuration files remain authoritative. At this documentation revision:
 
 Float8 training acceleration and W8A8 deployment quantization are separate stages. See [export.md](export.md) for export and calibration.
 
+In model YAML, `layers` lists complete blocks in execution order and determines the block count. An empty mapping (`{}`) uses the model's default block type and `ffn_common_dim`. Use `{ffn_dim: 3072}` to change the FFN width of one block. All blocks in a model share its `attn_config` settings. The supported types are `decoder` for pre and `mhsa` for post. Older YAML with `mhsa_layers` and flat attention fields remains supported.
+
 ## Two passes and the cache contract
 
 The [pre model](../../model/model.py) is the Chinese causal decoder: self-attention, optional cross-attention to pinyin, then FFN; its `lm_proj` produces Chinese logits. The post model is a bidirectional pinyin encoder returning hidden states and per-position legal-character masks. Post neither emits Chinese logits nor cross-attends to pre.

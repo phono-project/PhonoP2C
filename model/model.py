@@ -89,12 +89,12 @@ class PhonoP2CPreModel(PreTrainedModel):
         self.gradient_checkpointing = False
 
         self.layers = nn.ModuleList([])
-        for _ in range(config.mhsa_layers):
+        for block in config.layers:
             self.layers.append(
                 nn.ModuleDict({
                     "mhsa": MHSALayer(dim, config.attn_dim, config.mhsa_heads, config.rope_theta, config.max_seqlen),
                     "mhca": MHCALayer(dim, config.mhca_attn_dim, config.mhca_heads, config.rope_theta),
-                    "ffn": SwiGLU(dim, config.ffn_common_dim, dim),
+                    "ffn": SwiGLU(dim, block["ffn_dim"], dim),
                     "norm1": nn.RMSNorm(dim),
                     "norm2": nn.RMSNorm(dim),
                     "norm3": nn.RMSNorm(dim),
@@ -355,7 +355,7 @@ class PhonoP2CPostModel(PreTrainedModel):
         self.gradient_checkpointing = False
 
         self.layers = nn.ModuleList([])
-        for _ in range(config.mhsa_layers):
+        for block in config.layers:
             layer_mods = {
                 "mhsa": MHSALayer(dim, config.attn_dim, config.mhsa_heads, config.rope_theta, config.max_seqlen),
                 "norm1": nn.RMSNorm(dim),
@@ -363,11 +363,11 @@ class PhonoP2CPostModel(PreTrainedModel):
             }
             if config.use_moe_ffn:
                 layer_mods["ffn"] = MoE_EC_FFN(
-                    dim, config.ffn_common_dim,
+                    dim, block["ffn_dim"],
                     config.ffn_num_experts, config.ffn_choice, config.ffn_expert_dim,
                 )
             else:
-                layer_mods["ffn"] = SwiGLU(dim, config.ffn_common_dim, dim)
+                layer_mods["ffn"] = SwiGLU(dim, block["ffn_dim"], dim)
             self.layers.append(nn.ModuleDict(layer_mods))
 
         self.final_norm = nn.RMSNorm(dim)

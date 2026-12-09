@@ -18,6 +18,32 @@ Architecture overview
 from transformers import PretrainedConfig
 
 
+def _resolve_layers(layers, mhsa_layers, default_count, ffn_common_dim, block_type):
+    if type(ffn_common_dim) is not int or ffn_common_dim <= 0:
+        raise ValueError("ffn_common_dim must be a positive integer")
+    if mhsa_layers is not None and (type(mhsa_layers) is not int or mhsa_layers <= 0):
+        raise ValueError("mhsa_layers must be a positive integer")
+    if layers is None:
+        layers = [{} for _ in range(mhsa_layers or default_count)]
+    if not isinstance(layers, list) or not layers:
+        raise ValueError("layers must be a non-empty list of model blocks")
+    if mhsa_layers is not None and mhsa_layers != len(layers):
+        raise ValueError("mhsa_layers must match the number of entries in layers")
+
+    resolved = []
+    for idx, layer in enumerate(layers):
+        if not isinstance(layer, dict) or layer.keys() - {"type", "ffn_dim"}:
+            raise ValueError(f"layers[{idx}] must be a mapping with optional type and ffn_dim")
+        kind = layer.get("type", block_type)
+        if kind != block_type:
+            raise ValueError(f"layers[{idx}].type {kind!r} is unsupported; expected {block_type!r}")
+        ffn_dim = layer.get("ffn_dim", ffn_common_dim)
+        if type(ffn_dim) is not int or ffn_dim <= 0:
+            raise ValueError(f"layers[{idx}].ffn_dim must be a positive integer")
+        resolved.append({"type": kind, "ffn_dim": ffn_dim})
+    return resolved
+
+
 class PreModelConfig(PretrainedConfig):
     """Configuration for PhonoP2CPreModel (causal decoder)."""
     model_type = "phono_p2c_pre"
@@ -28,13 +54,14 @@ class PreModelConfig(PretrainedConfig):
         attn_dim: int = 256,
         rope_theta: float = 1000.0,
         max_seqlen: int = 128,
-        mhsa_layers: int = 8,
+        mhsa_layers: int | None = None,
         mhsa_heads: int = 4,
         ffn_common_dim: int = 4096,
         vocab_size: int = 10000,
         proj_size: int = 10000,
         mhca_heads: int = 4,
         mhca_attn_dim: int = 256,
+        layers: list[dict] | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -42,15 +69,15 @@ class PreModelConfig(PretrainedConfig):
         self.attn_dim = attn_dim
         self.rope_theta = rope_theta
         self.max_seqlen = max_seqlen
-        self.mhsa_layers = mhsa_layers
+        self.layers = _resolve_layers(layers, mhsa_layers, 8, ffn_common_dim, "decoder")
+        self.mhsa_layers = len(self.layers)
         self.mhsa_heads = mhsa_heads
         self.ffn_common_dim = ffn_common_dim
         # vocab_size: decoder input embedding (context vocab).
         self.vocab_size = vocab_size
         # proj_size: decoder output logits (chinese vocab).
         self.proj_size = proj_size
-        # Cross-attention over the post (encoder) hidden states.  These values
-        # live under the post_model section of the YAML config.
+        # Cross-attention over the post (encoder) hidden states.
         self.mhca_heads = mhca_heads
         self.mhca_attn_dim = mhca_attn_dim
 
@@ -65,7 +92,7 @@ class PostModelConfig(PretrainedConfig):
         attn_dim: int = 256,
         rope_theta: float = 1000.0,
         max_seqlen: int = 32,
-        mhsa_layers: int = 12,
+        mhsa_layers: int | None = None,
         mhsa_heads: int = 4,
         use_moe_ffn: bool = False,
         ffn_common_dim: int = 4096,
@@ -74,6 +101,7 @@ class PostModelConfig(PretrainedConfig):
         ffn_expert_dim: int = 0,
         vocab_size: int = 500,
         proj_size: int = 10000,
+        layers: list[dict] | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -81,7 +109,8 @@ class PostModelConfig(PretrainedConfig):
         self.attn_dim = attn_dim
         self.rope_theta = rope_theta
         self.max_seqlen = max_seqlen
-        self.mhsa_layers = mhsa_layers
+        self.layers = _resolve_layers(layers, mhsa_layers, 12, ffn_common_dim, "mhsa")
+        self.mhsa_layers = len(self.layers)
         self.mhsa_heads = mhsa_heads
         self.use_moe_ffn = use_moe_ffn
         self.ffn_common_dim = ffn_common_dim
@@ -95,31 +124,49 @@ class PostModelConfig(PretrainedConfig):
         self.proj_size = proj_size
 
 
+def _attention_settings(model_cfg, allowed, label):
+    settings = {key: model_cfg[key] for key in allowed if key in model_cfg}
+    if "attn_config" in model_cfg:
+        nested = model_cfg["attn_config"]
+        if not isinstance(nested, dict) or nested.keys() - allowed:
+            raise ValueError(f"{label}.attn_config accepts only {', '.join(sorted(allowed))}")
+        for key in settings.keys() & nested.keys():
+            if settings[key] != nested[key]:
+                raise ValueError(f"{label}.{key} conflicts with {label}.attn_config.{key}")
+        settings.update(nested)
+    return settings
+
+
 def build_configs_from_dict(d: dict, vocab_sizes: dict) -> tuple[PreModelConfig, PostModelConfig]:
     common = d.get("common", {})
     pre_d = d.get("pre_model", {})
     post_d = d.get("post_model", {})
+    self_keys = {"attn_dim", "mhsa_heads"}
+    pre_attn = _attention_settings(pre_d, self_keys | {"mhca_heads", "mhca_attn_dim"}, "pre_model")
+    post_attn = _attention_settings(post_d, self_keys, "post_model")
 
     pre_cfg = PreModelConfig(
         model_dim=common.get("model_dim", 768),
-        attn_dim=pre_d.get("attn_dim", common.get("model_dim", 768)),
+        attn_dim=pre_attn.get("attn_dim", common.get("model_dim", 768)),
         rope_theta=common.get("rope_theta", 1000.0),
         max_seqlen=pre_d.get("max_seqlen", 128),
-        mhsa_layers=pre_d.get("mhsa_layers", 8),
-        mhsa_heads=pre_d.get("mhsa_heads", 4),
+        mhsa_layers=pre_d.get("mhsa_layers"),
+        layers=pre_d.get("layers"),
+        mhsa_heads=pre_attn.get("mhsa_heads", 4),
         ffn_common_dim=pre_d.get("ffn_common_dim", 4096),
         vocab_size=vocab_sizes["context"],
         proj_size=vocab_sizes["chinese"],
-        mhca_heads=pre_d.get("mhca_heads", post_d.get("mhsa_heads", 4)),
-        mhca_attn_dim=pre_d.get("mhca_attn_dim", common.get("model_dim", 768)),
+        mhca_heads=pre_attn.get("mhca_heads", post_attn.get("mhsa_heads", 4)),
+        mhca_attn_dim=pre_attn.get("mhca_attn_dim", common.get("model_dim", 768)),
     )
     post_cfg = PostModelConfig(
         model_dim=common.get("model_dim", 768),
-        attn_dim=post_d.get("attn_dim", common.get("model_dim", 768)),
+        attn_dim=post_attn.get("attn_dim", common.get("model_dim", 768)),
         rope_theta=common.get("rope_theta", 1000.0),
         max_seqlen=post_d.get("max_seqlen", 32),
-        mhsa_layers=post_d.get("mhsa_layers", 12),
-        mhsa_heads=post_d.get("mhsa_heads", 4),
+        mhsa_layers=post_d.get("mhsa_layers"),
+        layers=post_d.get("layers"),
+        mhsa_heads=post_attn.get("mhsa_heads", 4),
         use_moe_ffn=post_d.get("use_moe_ffn", False),
         ffn_common_dim=post_d.get("ffn_common_dim", 4096),
         ffn_num_experts=post_d.get("ffn_num_experts", 0),
