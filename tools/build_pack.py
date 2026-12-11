@@ -1,4 +1,4 @@
-"""Build and validate a phono-core model package (format version 2.2)."""
+"""Build and validate a phono-core model package."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-MODEL_FORMAT_VERSION = "2.2"
 PRE_METHODS = {"pre_model_pass1", "pre_model_pass2", "pre_model_cross_kv"}
 POST_METHODS = {"post_model"}
 SEGMENT_METHODS = {"forward"}
@@ -51,6 +50,22 @@ def _number(config: dict[str, Any], key: str, label: str) -> float:
     if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
         raise ValueError(f"{label}.{key} must be a positive number")
     return float(value)
+
+
+def _decoder_cache_layout(config: dict[str, Any]) -> dict[str, Any]:
+    layers = config.get("layers")
+    if not isinstance(layers, list) or len(layers) != config["mhsa_layers"]:
+        raise ValueError("pre config layers must match the decoder depth")
+    for layer in layers:
+        if not isinstance(layer, dict) or any(
+            type(layer.get(key)) is not bool for key in ("self_kv", "pinyin_mhca", "ffn")
+        ):
+            raise ValueError("pre config layers require boolean self_kv, pinyin_mhca and ffn fields")
+    self_layers = [index for index, layer in enumerate(layers) if layer["self_kv"]]
+    cross_layers = [index for index, layer in enumerate(layers) if layer["pinyin_mhca"]]
+    if not self_layers or not cross_layers:
+        raise ValueError("pre config must have at least one layer for each cache")
+    return {"decoder_layers": len(layers), "self_kv_layers": self_layers, "cross_kv_layers": cross_layers}
 
 
 def _validate_hf_config(config: dict[str, Any], kind: str) -> None:
@@ -106,7 +121,8 @@ def _shape(program, method: str, direction: str, index: int) -> list[int]:
 
 def _validate_program_contract(pre_program, post_program, pre: dict[str, Any],
                                post: dict[str, Any], batch_size: int) -> None:
-    pre_cache = [pre["mhsa_layers"], 2, 1, pre["max_seqlen"],
+    layout = _decoder_cache_layout(pre)
+    pre_cache = [len(layout["self_kv_layers"]), 2, 1, pre["max_seqlen"],
                  pre["mhsa_heads"], pre["attn_dim"] // pre["mhsa_heads"]]
     if _shape(pre_program, "pre_model_pass1", "input", 0) != [1, pre["max_seqlen"]]:
         raise ValueError("pre_model_pass1 input shape disagrees with pre config")
@@ -118,7 +134,11 @@ def _validate_program_contract(pre_program, post_program, pre: dict[str, Any],
         raise ValueError("runtime batch size disagrees with pre_model_pass2")
     if _shape(pre_program, "pre_model_pass2", "input", 1) != pass2_cache:
         raise ValueError("pre_model_pass2 cache shape disagrees with config")
-    cross_shape = [pre["mhsa_layers"], 2, 1, post["max_seqlen"],
+    if _shape(pre_program, "pre_model_pass1", "output", 0) != pre_cache:
+        raise ValueError("pre_model_pass1 output cache shape disagrees with config")
+    if _shape(pre_program, "pre_model_pass2", "output", 1) != pass2_cache:
+        raise ValueError("pre_model_pass2 output cache shape disagrees with config")
+    cross_shape = [len(layout["cross_kv_layers"]), 2, 1, post["max_seqlen"],
                    pre["mhca_heads"], pre["mhca_attn_dim"] // pre["mhca_heads"]]
     if _shape(pre_program, "pre_model_cross_kv", "input", 0) != [1, post["max_seqlen"], post["model_dim"]]:
         raise ValueError("pre_model_cross_kv input shape disagrees with post config")
@@ -192,12 +212,12 @@ def build_package(args: argparse.Namespace) -> Path:
         if actual_sizes[label] != expected:
             raise ValueError(f"{label} is {actual_sizes[label]}, but vocabulary requires {expected}")
 
-    if not args.model_version.startswith("v2_2-"):
-        raise ValueError("model version must start with 'v2_2-' to bind it to format 2.2")
+    if not args.model_version.strip() or not args.model_format_version.strip():
+        raise ValueError("model and format version labels must be non-empty")
     if args.batch_size <= 0:
         raise ValueError("batch size must be positive")
     if args.cache_dtype not in {"float32"}:
-        raise ValueError("phono-core v2.2 currently requires cache dtype float32")
+        raise ValueError("phono-core currently requires cache dtype float32")
     pre_program = _validate_pte(paths["pre_model"], "pre model", PRE_METHODS)
     post_program = _validate_pte(paths["post_model"], "post model", POST_METHODS)
     _validate_program_contract(pre_program, post_program, pre, post, args.batch_size)
@@ -233,10 +253,12 @@ def build_package(args: argparse.Namespace) -> Path:
 
     package_config: dict[str, Any] = {
         "model_version": args.model_version,
-        "model_format_version": MODEL_FORMAT_VERSION,
+        "model_format_version": args.model_format_version,
         "common": {"model_dim": pre["model_dim"], "rope_theta": pre["rope_theta"]},
-        "pre_model": {key: pre[key] for key in
-                      ("max_seqlen", "mhsa_layers", "mhsa_heads", "attn_dim", "ffn_common_dim")},
+        "pre_model": {
+            **{key: pre[key] for key in ("max_seqlen", "mhsa_heads", "attn_dim", "ffn_common_dim")},
+            **_decoder_cache_layout(pre),
+        },
         "post_model": {
             **{key: post[key] for key in
                ("max_seqlen", "mhsa_layers", "mhsa_heads", "attn_dim", "ffn_common_dim")},
@@ -304,7 +326,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--context-vocab", required=True)
     parser.add_argument("--pinyin-vocab", required=True)
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--model-version", required=True, help="must start with v2_2-")
+    parser.add_argument("--model-version", required=True)
+    parser.add_argument("--model-format-version", default="development")
     parser.add_argument("--context-special-token", action="append", default=["bos_token"])
     parser.add_argument("--batch-size", type=int, default=3)
     parser.add_argument("--cache-dtype", default="float32")
@@ -318,8 +341,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    output = build_package(build_parser().parse_args(argv))
-    print(f"Built phono-core model package {MODEL_FORMAT_VERSION}: {output}")
+    args = build_parser().parse_args(argv)
+    output = build_package(args)
+    print(f"Built phono-core model package {args.model_format_version}: {output}")
 
 
 if __name__ == "__main__":

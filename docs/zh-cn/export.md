@@ -44,14 +44,14 @@ python demo.py \
 
 程序首先执行 greedy 解码；当 beam size 大于一时，继续输出 N-best beam-search 结果及耗时。
 
-## 4. `tools/build_pack_v2_2.py` — phono-core 模型包构建器
+## 4. `tools/build_pack.py` — phono-core 模型包构建器
 
-版本化构建器会先校验导出的程序、Hugging Face 模型配置和 tokenizer 词表，再组装 phono-core 模型包。文件名和内部的 `MODEL_FORMAT_VERSION` 固定为 v2.2；将来出现新的模型包 schema 时应新增构建器，而不是修改本文件。
+构建器校验 PTE 程序、模型配置和词表，并记录按 decoder 执行顺序排列的零基 `self_kv_layers` 和 `cross_kv_layers`。开发期间 `--model-format-version` 默认使用 `development`。
 
-必需输入包括 pre/post PTE、各自的 `PhonoP2CPreModel` 与 `PhonoP2CPostModel` `config.json`、Chinese/context/pinyin 三个词表、输出目录，以及以 `v2_2-` 开头的模型版本。Segment PTE 与字符词表是可选输入，但必须同时提供；也可额外提供其 Hugging Face config，以启用更多校验。
+必需输入包括 pre/post PTE、各自的 `PhonoP2CPreModel` 与 `PhonoP2CPostModel` `config.json`、Chinese/context/pinyin 三个词表、输出目录，以及模型版本标识。Segment PTE 与字符词表是可选输入，但必须同时提供；也可额外提供其 Hugging Face config，以启用更多校验。
 
 ```bash
-python tools/build_pack_v2_2.py \
+python tools/build_pack.py \
   --pre-model export_output/pre_model.pte \
   --post-model export_output/post_model.pte \
   --pre-config checkpoints/<run>/final_model/pre_model/config.json \
@@ -59,7 +59,7 @@ python tools/build_pack_v2_2.py \
   --chinese-vocab vocabs/chinese_vocab.txt \
   --context-vocab vocabs/context_vocab.txt \
   --pinyin-vocab vocabs/pinyin_vocab.txt \
-  --model-version v2_2-<name> \
+  --model-version <model-version> \
   --output-dir <package-dir>
 ```
 

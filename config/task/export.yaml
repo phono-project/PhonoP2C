@@ -16,7 +16,7 @@ dtype: float32
 
 model_metadata:
   version: v2_1-base-alpha05
-  format_version: "2.1"
+  format_version: development
 
 # Representative inputs used to capture dynamic graphs.
 example_inputs:

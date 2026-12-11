@@ -44,14 +44,14 @@ python demo.py \
 
 It first runs greedy decoding and then, when the beam size is greater than one, prints N-best beam-search results and execution time.
 
-## 4. `tools/build_pack_v2_2.py` — phono-core Package Builder
+## 4. `tools/build_pack.py` — phono-core Package Builder
 
-The versioned package builder validates exported programs, Hugging Face model configurations, and tokenizer vocabularies before assembling a phono-core model package. Its filename and `MODEL_FORMAT_VERSION` are fixed at v2.2; a future package schema should use a new builder instead of changing this file.
+The package builder validates PTE programs, model configurations, and vocabularies. The package records zero-based `self_kv_layers` and `cross_kv_layers` in decoder order. During development, `--model-format-version` defaults to `development`.
 
-Required inputs are the pre/post PTE programs, their respective `PhonoP2CPreModel` and `PhonoP2CPostModel` `config.json` files, the Chinese/context/pinyin vocabularies, an output directory, and a model version beginning with `v2_2-`. A segment PTE and its character vocabulary are optional and must be provided together; its Hugging Face config may also be supplied for additional checks.
+Required inputs are the pre/post PTE programs, their respective `PhonoP2CPreModel` and `PhonoP2CPostModel` `config.json` files, the Chinese/context/pinyin vocabularies, an output directory, and a model version label. A segment PTE and its character vocabulary are optional and must be provided together; its Hugging Face config may also be supplied for additional checks.
 
 ```bash
-python tools/build_pack_v2_2.py \
+python tools/build_pack.py \
   --pre-model export_output/pre_model.pte \
   --post-model export_output/post_model.pte \
   --pre-config checkpoints/<run>/final_model/pre_model/config.json \
@@ -59,7 +59,7 @@ python tools/build_pack_v2_2.py \
   --chinese-vocab vocabs/chinese_vocab.txt \
   --context-vocab vocabs/context_vocab.txt \
   --pinyin-vocab vocabs/pinyin_vocab.txt \
-  --model-version v2_2-<name> \
+  --model-version <model-version> \
   --output-dir <package-dir>
 ```
 

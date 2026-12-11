@@ -52,13 +52,13 @@ pixi run python demo.py --checkpoint <checkpoint-dir> --text "今天" --pinyin t
 
 ## 导出部署 / Export for deployment
 
-在 [导出配置](config/task/export.yaml)中设置检查点、输出目录和量化方式，再导出 ExecuTorch 模型。随后使用 `tools/build_pack_v2_2.py`，结合模型配置、词表及所需的分词资源组装 phono-core v2.2 模型包。完整打包参数与示例见 [中文](docs/zh-cn/export.md) / [English](docs/en-us/export.md)。
+在 [导出配置](config/task/export.yaml)中设置检查点、输出目录和量化方式，再导出 ExecuTorch 模型。随后使用 `tools/build_pack.py`，结合模型配置、词表及所需的分词资源组装 phono-core 模型包。完整打包参数与示例见 [中文](docs/zh-cn/export.md) / [English](docs/en-us/export.md)。
 
-Set the checkpoint, output directory, and quantization mode in the [export configuration](config/task/export.yaml), then export the ExecuTorch models. Use `tools/build_pack_v2_2.py` with the model configuration, vocabularies, and required segmentation resources to assemble a phono-core v2.2 package. See the [export guide](docs/en-us/export.md) for packaging arguments and examples.
+Set the checkpoint, output directory, and quantization mode in the [export configuration](config/task/export.yaml), then export the ExecuTorch models. Use `tools/build_pack.py` with the model configuration, vocabularies, and required segmentation resources to assemble a phono-core package. See the [export guide](docs/en-us/export.md) for packaging arguments and examples.
 
 ```sh
 pixi run python main.py task=export
-pixi run python tools/build_pack_v2_2.py --help
+pixi run python tools/build_pack.py --help
 ```
 
 ## 模型概览 / Model overview
@@ -74,7 +74,7 @@ The model uses an encoder-decoder architecture: a pinyin encoder represents the 
 | `main.py`, `tasks/` | 任务入口与训练流程 / Task entry points and training |
 | `datasets_pipeline/`, `tools/subset.py` | 数据处理与语料抽样 / Data processing and corpus sampling |
 | `model/`, `tokenizer/`, `loss/`, `metrics/` | 模型、分词器、损失和评估 / Models, tokenizer, losses, and evaluation |
-| `export/`, `tools/build_pack_v2_2.py`, `demo.py` | 导出、打包与推理 / Export, packaging, and inference |
+| `export/`, `tools/build_pack.py`, `demo.py` | 导出、打包与推理 / Export, packaging, and inference |
 | `config/`, `vocabs/` | 运行配置与词表 / Configuration and vocabularies |
 
 运行测试 / Run tests:

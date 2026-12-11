@@ -1,6 +1,6 @@
 import pytest
 
-from tools.build_pack_v2_2 import _tokens, _validate_hf_config, build_parser
+from tools.build_pack import _tokens, _validate_hf_config, build_parser
 
 
 def _pre_config():
@@ -42,7 +42,7 @@ def test_parser_keeps_segment_inputs_optional():
         "--pre-model", "pre.pte", "--post-model", "post.pte",
         "--pre-config", "pre.json", "--post-config", "post.json",
         "--chinese-vocab", "chinese.txt", "--context-vocab", "context.txt",
-        "--pinyin-vocab", "pinyin.txt", "--model-version", "v2_2-test",
+        "--pinyin-vocab", "pinyin.txt", "--model-version", "interleaved-test",
         "--output-dir", "pack",
     ]
     args = parser.parse_args(required)

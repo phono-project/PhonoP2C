@@ -18,7 +18,7 @@ PhonoP2C generates Chinese characters from preceding Chinese text and pinyin syl
 2. From the repository root, run `pixi run python main.py task=preprocess` to produce training and validation data.
 3. Adjust training and device settings, then run `pixi run python main.py task=train` to produce a checkpoint containing `pre_model/` and `post_model/`.
 4. Try the checkpoint with `pixi run python demo.py --checkpoint <checkpoint-dir> --text "今天" --pinyin tian qi hen hao`.
-5. Configure the export task, run `pixi run python main.py task=export`, then follow the export guide to assemble a phono-core package with `tools/build_pack_v2_2.py`.
+5. Configure the export task, run `pixi run python main.py task=export`, then follow the export guide to assemble a phono-core package with `tools/build_pack.py`.
 
 `demo.py` reads PyTorch checkpoints; phono-core reads packages assembled from exported models. See the guides above for each stage's inputs and arguments.
 
@@ -31,7 +31,7 @@ PhonoP2C generates Chinese characters from preceding Chinese text and pinyin syl
 | [datasets_pipeline/dataset.py](../../datasets_pipeline/dataset.py) | Online data transforms and training data loading |
 | [model/](../../model/), [tokenizer/](../../tokenizer/) | Models and vocabulary encoding/decoding |
 | [config/](../../config/) | Data, model, training, device, and export configuration |
-| [export/](../../export/), [tools/build_pack_v2_2.py](../../tools/build_pack_v2_2.py) | Program export and model package building |
+| [export/](../../export/), [tools/build_pack.py](../../tools/build_pack.py) | Program export and model package building |
 
 ## Environment and tests
 

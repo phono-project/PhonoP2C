@@ -18,7 +18,7 @@ PhonoP2C 根据中文上文和拼音音节生成汉字。本仓库提供从语�
 2. 在仓库根目录运行 `pixi run python main.py task=preprocess`，生成训练与验证数据。
 3. 调整训练与设备配置后，运行 `pixi run python main.py task=train`，得到包含 `pre_model/` 和 `post_model/` 的检查点。
 4. 用 `pixi run python demo.py --checkpoint <checkpoint-dir> --text "今天" --pinyin tian qi hen hao` 试用检查点。
-5. 配置导出任务，运行 `pixi run python main.py task=export`，再按导出文档使用 `tools/build_pack_v2_2.py` 组装 phono-core 模型包。
+5. 配置导出任务，运行 `pixi run python main.py task=export`，再按导出文档使用 `tools/build_pack.py` 组装 phono-core 模型包。
 
 `demo.py` 读取 PyTorch 检查点；phono-core 读取导出后组装的模型包。各阶段的输入和参数见上表中的文档。
 
@@ -31,7 +31,7 @@ PhonoP2C 根据中文上文和拼音音节生成汉字。本仓库提供从语�
 | [datasets_pipeline/dataset.py](../../datasets_pipeline/dataset.py) | 在线数据变换与训练数据加载 |
 | [model/](../../model/)、[tokenizer/](../../tokenizer/) | 模型与词表编解码 |
 | [config/](../../config/) | 数据、模型、训练、设备和导出配置 |
-| [export/](../../export/)、[tools/build_pack_v2_2.py](../../tools/build_pack_v2_2.py) | 导出程序与模型包构建 |
+| [export/](../../export/)、[tools/build_pack.py](../../tools/build_pack.py) | 导出程序与模型包构建 |
 
 ## 运行环境与测试
 
