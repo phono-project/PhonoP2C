@@ -32,6 +32,8 @@ Float8 training acceleration and W8A8 deployment quantization are separate stage
 
 In model YAML, `layers` lists complete blocks in execution order and determines the block count. An empty mapping (`{}`) uses the model's default block type and `ffn_common_dim`. Use `{ffn_dim: 3072}` to change the FFN width of one block. Attention blocks in a model share its `attn_config` settings. The default types are `decoder` for pre and `mhsa` for post. Older YAML with `mhsa_layers` and flat attention fields remains supported.
 
+Each decoder layer can independently set `self_kv`, `pinyin_mhca`, and `ffn` to `false`. All three default to `true`. Self-attention and cross-attention each need at least one enabled layer in the decoder, and each cache uses its own compact layer axis.
+
 Post also accepts `convnext_v2_1d` blocks alongside `mhsa`. Use `kernel_size` for a single odd kernel or `kernel_sizes` to split channels approximately evenly among multiple scales. Symmetric zero padding preserves the syllable count, and GRN uses only valid syllables from the same sequence. See [small_scheme2_conv.yaml](../../config/model/small_scheme2_conv.yaml) for an example.
 
 ## Two passes and the cache contract

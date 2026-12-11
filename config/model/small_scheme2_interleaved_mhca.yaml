@@ -1,0 +1,27 @@
+common:
+  model_dim: 512
+  rope_theta: 1000.0
+
+pre_model:
+  max_seqlen: 128
+  attn_config:
+    mhsa_heads: 4
+    attn_dim: 256
+    mhca_heads: 4
+    mhca_attn_dim: 256
+  ffn_common_dim: 2048
+  layers:
+    - {self_kv: true, pinyin_mhca: true, ffn: true}
+    - {self_kv: true, pinyin_mhca: false, ffn: true}
+    - {self_kv: true, pinyin_mhca: true, ffn: true}
+    - {self_kv: true, pinyin_mhca: false, ffn: true}
+
+post_model:
+  max_seqlen: 32
+  attn_config:
+    mhsa_heads: 4
+    attn_dim: 256
+  ffn_common_dim: 2048
+  layers:
+    - {}
+    - {}

@@ -32,6 +32,8 @@ pixi run test
 
 模型 YAML 的 `layers` 按执行顺序列出完整的块，列表长度决定块数。`{}` 使用该模型的默认块类型和 `ffn_common_dim`，也可以用 `{ffn_dim: 3072}` 覆盖单块的 FFN 宽度。`attn_config` 为同一个模型的所有注意力块提供配置。默认块类型是 pre 的 `decoder` 和 post 的 `mhsa`。旧 YAML 的 `mhsa_layers` 和平铺注意力字段仍可读取。
 
+每个 decoder 层可分别将 `self_kv`、`pinyin_mhca` 和 `ffn` 设为 `false`，默认均为 `true`。自注意力和跨注意力在整个 decoder 中各需至少启用一层，两类缓存各有独立的紧凑层轴。
+
 post 也支持 `convnext_v2_1d`，可与 `mhsa` 混用。`kernel_size` 指定单个奇数卷积核，`kernel_sizes` 则把通道近似均分给多个尺度。卷积使用双向补零并保留音节数，GRN 只统计每条序列自己的有效音节。示例见 [small_scheme2_conv.yaml](../../config/model/small_scheme2_conv.yaml)。
 
 ## 两遍前向与缓存契约

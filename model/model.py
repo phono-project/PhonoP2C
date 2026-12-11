@@ -89,18 +89,25 @@ class PhonoP2CPreModel(PreTrainedModel):
         self.max_seqlen = config.max_seqlen
         self.gradient_checkpointing = False
 
-        self.layers = nn.ModuleList([])
+        self.self_kv_layers = config.self_kv_layers
+        self.cross_kv_layers = config.cross_kv_layers
+        self.self_kv_slots = {layer: slot for slot, layer in enumerate(self.self_kv_layers)}
+        self.cross_kv_slots = {layer: slot for slot, layer in enumerate(self.cross_kv_layers)}
+
+        self.layers = nn.ModuleList()
         for block in config.layers:
-            self.layers.append(
-                nn.ModuleDict({
-                    "mhsa": MHSALayer(dim, config.attn_dim, config.mhsa_heads, config.rope_theta, config.max_seqlen),
-                    "mhca": MHCALayer(dim, config.mhca_attn_dim, config.mhca_heads, config.rope_theta),
-                    "ffn": SwiGLU(dim, block["ffn_dim"], dim),
-                    "norm1": nn.RMSNorm(dim),
-                    "norm2": nn.RMSNorm(dim),
-                    "norm3": nn.RMSNorm(dim),
-                })
-            )
+            layer = nn.ModuleDict()
+            if block["self_kv"]:
+                layer["mhsa"] = MHSALayer(dim, config.attn_dim, config.mhsa_heads, config.rope_theta,
+                                           config.max_seqlen)
+                layer["norm1"] = nn.RMSNorm(dim)
+            if block["pinyin_mhca"]:
+                layer["mhca"] = MHCALayer(dim, config.mhca_attn_dim, config.mhca_heads, config.rope_theta)
+                layer["norm2"] = nn.RMSNorm(dim)
+            if block["ffn"]:
+                layer["ffn"] = SwiGLU(dim, block["ffn_dim"], dim)
+                layer["norm3"] = nn.RMSNorm(dim)
+            self.layers.append(layer)
         self.final_norm = nn.RMSNorm(dim)
         self.lm_proj = nn.Linear(dim, config.proj_size, bias=False)
 
@@ -108,51 +115,57 @@ class PhonoP2CPreModel(PreTrainedModel):
 
     def _checkpoint_pass1_layer(self, layer, hidden, offsets, position_ids, min_seqlen, max_seqlen):
         """Unconditional decoder layer block (pass 1), checkpointable."""
-        residual = hidden
-        hidden = layer["norm1"](hidden)
-        hidden, kv = layer["mhsa"](
-            hidden, offsets=offsets, is_causal=True,
-            position_ids=position_ids, return_kv=True,
-            min_seqlen=min_seqlen, max_seqlen=max_seqlen,
-        )
-        hidden = hidden + residual
+        kv = None
+        if "mhsa" in layer:
+            residual = hidden
+            hidden = layer["norm1"](hidden)
+            hidden, kv = layer["mhsa"](
+                hidden, offsets=offsets, is_causal=True,
+                position_ids=position_ids, return_kv=True,
+                min_seqlen=min_seqlen, max_seqlen=max_seqlen,
+            )
+            hidden = hidden + residual
 
-        residual = hidden
-        hidden = layer["norm3"](hidden)
-        hidden = layer["ffn"](hidden)
-        hidden = hidden + residual
+        if "ffn" in layer:
+            residual = hidden
+            hidden = layer["norm3"](hidden)
+            hidden = layer["ffn"](hidden)
+            hidden = hidden + residual
         return hidden, kv
 
     def _checkpoint_pass2_layer(self, layer, hidden, offsets, position_ids, past_kv,
-                                layer_idx, prefix_lens, min_seqlen_full, max_seqlen_full,
+                                self_slot, prefix_lens, min_seqlen_full, max_seqlen_full,
                                 post_hidden, q_pos_ids, kv_pos_ids, min_seqlen, max_seqlen):
         """Conditional (cross-attended) decoder layer block (pass 2), checkpointable."""
-        residual = hidden
-        hidden = layer["norm1"](hidden)
-        hidden, _ = layer["mhsa"](
-            hidden, offsets=offsets, is_causal=True,
-            position_ids=position_ids, past_kv=past_kv, layer_idx=layer_idx,
-            prefix_lens=prefix_lens,
-            min_seqlen=min_seqlen, max_seqlen=max_seqlen,
-            min_seqlen_full=min_seqlen_full, max_seqlen_full=max_seqlen_full,
-        )
-        hidden = hidden + residual
+        if "mhsa" in layer:
+            residual = hidden
+            hidden = layer["norm1"](hidden)
+            hidden, _ = layer["mhsa"](
+                hidden, offsets=offsets, is_causal=True,
+                position_ids=position_ids, past_kv=past_kv, layer_idx=self_slot,
+                prefix_lens=prefix_lens,
+                min_seqlen=min_seqlen, max_seqlen=max_seqlen,
+                min_seqlen_full=min_seqlen_full, max_seqlen_full=max_seqlen_full,
+            )
+            hidden = hidden + residual
 
-        residual = hidden
-        hidden = layer["norm2"](hidden)
-        hidden = layer["mhca"](
-            hidden, enc_hidden=post_hidden,
-            offsets=offsets, post_offsets=offsets,
-            q_position_ids=q_pos_ids, kv_position_ids=kv_pos_ids,
-            min_seqlen_q=min_seqlen, max_seqlen_q=max_seqlen,
-            min_seqlen_kv=min_seqlen, max_seqlen_kv=max_seqlen,
-        )
-        hidden = hidden + residual
+        if "mhca" in layer:
+            residual = hidden
+            hidden = layer["norm2"](hidden)
+            hidden = layer["mhca"](
+                hidden, enc_hidden=post_hidden,
+                offsets=offsets, post_offsets=offsets,
+                q_position_ids=q_pos_ids, kv_position_ids=kv_pos_ids,
+                min_seqlen_q=min_seqlen, max_seqlen_q=max_seqlen,
+                min_seqlen_kv=min_seqlen, max_seqlen_kv=max_seqlen,
+            )
+            hidden = hidden + residual
 
-        residual = hidden
-        hidden = layer["norm3"](hidden)
-        hidden = layer["ffn"](hidden)
-        hidden = hidden + residual
+        if "ffn" in layer:
+            residual = hidden
+            hidden = layer["norm3"](hidden)
+            hidden = layer["ffn"](hidden)
+            hidden = hidden + residual
         return hidden
 
     def forward(self, input_ids, offsets=None, min_seqlen=None, max_seqlen=None,
@@ -212,16 +225,17 @@ class PhonoP2CPreModel(PreTrainedModel):
             past_v_list = []
             for layer_idx, layer in enumerate(self.layers):
                 if using_cross:
+                    self_slot = self.self_kv_slots.get(layer_idx)
                     if self.gradient_checkpointing:
                         hidden = _layer_checkpoint(
                             self._checkpoint_pass2_layer, layer, hidden,
-                            offsets, position_ids, past_kv, layer_idx,
+                            offsets, position_ids, past_kv, self_slot,
                             prefix_lens, min_seqlen_full, max_seqlen_full,
                             post_hidden, q_pos_ids, kv_pos_ids, min_seqlen, max_seqlen,
                         )
                     else:
                         hidden = self._checkpoint_pass2_layer(
-                            layer, hidden, offsets, position_ids, past_kv, layer_idx,
+                            layer, hidden, offsets, position_ids, past_kv, self_slot,
                             prefix_lens, min_seqlen_full, max_seqlen_full,
                             post_hidden, q_pos_ids, kv_pos_ids, min_seqlen, max_seqlen,
                         )
@@ -235,8 +249,9 @@ class PhonoP2CPreModel(PreTrainedModel):
                         hidden, kv = self._checkpoint_pass1_layer(
                             layer, hidden, offsets, position_ids, min_seqlen, max_seqlen
                         )
-                    past_k_list.append(kv[0])
-                    past_v_list.append(kv[1])
+                    if kv is not None:
+                        past_k_list.append(kv[0])
+                        past_v_list.append(kv[1])
 
             hidden = self.final_norm(hidden)
             if logits_candidate_ids is None:
@@ -276,44 +291,46 @@ class PhonoP2CPreModel(PreTrainedModel):
 
             cache_context = None
             if using_cache and use_custom_ops:
-                cache_context = self.layers[0]["mhsa"].cached_attention_context(
+                cache_context = self.layers[self.self_kv_layers[0]]["mhsa"].cached_attention_context(
                     hidden, current_seqlen, cache_positions)
             plain_past_kv = []
             for layer_idx, layer in enumerate(self.layers):
-                residual = hidden
-                hidden = layer["norm1"](hidden)
-                if using_cache:
-                    hidden, kv_cache_memory = layer["mhsa"](
-                        hidden, is_causal=True,
-                        kv_cache_full=kv_cache_memory,
-                        cache_pos=current_seqlen,
-                        layer_idx=layer_idx,
-                        use_custom_ops=use_custom_ops,
-                        cache_context=cache_context,
-                    )
-                else:
-                    hidden, kv = layer["mhsa"](
-                        hidden, is_causal=True, return_kv=not using_cross,
-                    )
-                    if not using_cross:
-                        plain_past_kv.append(kv)
-                hidden = hidden + residual
+                if "mhsa" in layer:
+                    residual = hidden
+                    hidden = layer["norm1"](hidden)
+                    if using_cache:
+                        hidden, kv_cache_memory = layer["mhsa"](
+                            hidden, is_causal=True,
+                            kv_cache_full=kv_cache_memory,
+                            cache_pos=current_seqlen,
+                            layer_idx=self.self_kv_slots[layer_idx],
+                            use_custom_ops=use_custom_ops,
+                            cache_context=cache_context,
+                        )
+                    else:
+                        hidden, kv = layer["mhsa"](
+                            hidden, is_causal=True, return_kv=not using_cross,
+                        )
+                        if not using_cross:
+                            plain_past_kv.append(kv)
+                    hidden = hidden + residual
 
-                if using_cross:
+                if using_cross and "mhca" in layer:
                     residual = hidden
                     hidden = layer["norm2"](hidden)
                     hidden = layer["mhca"](
                         hidden, enc_hidden=post_hidden,
-                        cross_kv=None if cross_kv is None else cross_kv[layer_idx],
+                        cross_kv=None if cross_kv is None else cross_kv[self.cross_kv_slots[layer_idx]],
                         q_pos_start=cross_q_start,
                         kv_pos_offset=kv_pos_offset,
                     )
                     hidden = hidden + residual
 
-                residual = hidden
-                hidden = layer["norm3"](hidden)
-                hidden = layer["ffn"](hidden)
-                hidden = hidden + residual
+                if "ffn" in layer:
+                    residual = hidden
+                    hidden = layer["norm3"](hidden)
+                    hidden = layer["ffn"](hidden)
+                    hidden = hidden + residual
 
             # Exported pass 1 only mutates and returns the cache.  Stop before
             # the final normalization and vocabulary projection so prefill does

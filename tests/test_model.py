@@ -493,3 +493,49 @@ def test_pass2_self_attn_matches_reference(tiny_models):
         suffix_out = layer.out_proj(o[3:5].reshape(2, 16))
 
     assert torch.allclose(out, suffix_out, atol=1e-5)
+
+
+def test_decoder_cache_slots_are_independent(tiny_cfg_dict, tiny_vocab_sizes, tmp_path):
+    from copy import deepcopy
+
+    from export.task import _CrossKvProjector
+    from loss import get_loss_fn
+    from model.beam_search import create_pre_kv_cache
+    from model.config import build_configs_from_dict
+    from model.model import PhonoP2CPostModel, PhonoP2CPreModel
+    from model.wrapper import PhonoP2CTrainWrapper
+
+    config = deepcopy(tiny_cfg_dict)
+    config["pre_model"].pop("mhsa_layers")
+    config["pre_model"]["layers"] = [
+        {"self_kv": False, "ffn": False},
+        {"pinyin_mhca": False},
+        {"pinyin_mhca": False},
+    ]
+    pre_cfg, post_cfg = build_configs_from_dict(config, tiny_vocab_sizes)
+    pre = PhonoP2CPreModel(pre_cfg)
+    post = PhonoP2CPostModel(post_cfg)
+    pre.save_pretrained(tmp_path)
+    pre = PhonoP2CPreModel.from_pretrained(tmp_path)
+    assert pre.self_kv_layers == (1, 2)
+    assert pre.cross_kv_layers == (0,)
+    assert set(pre.layers[0]) == {"mhca", "norm2"}
+
+    pre.gradient_checkpointing = True
+    wrapper = PhonoP2CTrainWrapper(pre, post, get_loss_fn("ce"))
+    result = _run_wrapper(wrapper, *_two_phase_batch()[1:])
+    result.loss.backward()
+    assert pre.layers[0]["mhca"].q_proj.weight.grad is not None
+    assert pre.layers[2]["mhsa"].out_proj.weight.grad is not None
+
+    tokens = torch.tensor([[1, 2]])
+    source = post(torch.tensor([[30, 31]]))[0]
+    cross_kv = _CrossKvProjector(pre)(source)
+    self_kv = create_pre_kv_cache(pre, 1, tokens.device, source.dtype)
+    assert cross_kv.shape[0] == 1
+    assert self_kv.shape[0] == 2
+    with torch.no_grad():
+        direct = pre(tokens, post_hidden=source, post_position_offset=1)[0]
+        cached = pre(tokens, kv_cache_memory=self_kv, current_seqlen=torch.zeros(1, dtype=torch.long),
+                     cross_kv=cross_kv, post_position_offset=1)[0]
+    torch.testing.assert_close(cached, direct)

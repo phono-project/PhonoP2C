@@ -39,6 +39,8 @@ def _resolve_layers(layers, mhsa_layers, default_count, ffn_common_dim, block_ty
         if kind != block_type and not conv:
             raise ValueError(f"layers[{idx}].type {kind!r} is unsupported")
         allowed = {"type", "ffn_dim"}
+        if kind == "decoder":
+            allowed.update(("self_kv", "pinyin_mhca", "ffn"))
         if conv:
             allowed.update(("kernel_size", "kernel_sizes"))
         if layer.keys() - allowed:
@@ -47,6 +49,12 @@ def _resolve_layers(layers, mhsa_layers, default_count, ffn_common_dim, block_ty
         if type(ffn_dim) is not int or ffn_dim <= 0:
             raise ValueError(f"layers[{idx}].ffn_dim must be a positive integer")
         block = {"type": kind, "ffn_dim": ffn_dim}
+        if kind == "decoder":
+            for key in ("self_kv", "pinyin_mhca", "ffn"):
+                value = layer.get(key, True)
+                if type(value) is not bool:
+                    raise ValueError(f"layers[{idx}].{key} must be a boolean")
+                block[key] = value
         if conv:
             if "kernel_size" in layer and "kernel_sizes" in layer:
                 raise ValueError(f"layers[{idx}] must specify only one of kernel_size and kernel_sizes")
@@ -87,6 +95,8 @@ class PreModelConfig(PretrainedConfig):
         self.max_seqlen = max_seqlen
         self.layers = _resolve_layers(layers, mhsa_layers, 8, ffn_common_dim, "decoder")
         self.mhsa_layers = len(self.layers)
+        if not self.self_kv_layers or not self.cross_kv_layers:
+            raise ValueError("decoder requires at least one self_kv layer and one pinyin_mhca layer")
         self.mhsa_heads = mhsa_heads
         self.ffn_common_dim = ffn_common_dim
         # vocab_size: decoder input embedding (context vocab).
@@ -96,6 +106,15 @@ class PreModelConfig(PretrainedConfig):
         # Cross-attention over the post (encoder) hidden states.
         self.mhca_heads = mhca_heads
         self.mhca_attn_dim = mhca_attn_dim
+
+
+    @property
+    def self_kv_layers(self):
+        return tuple(index for index, layer in enumerate(self.layers) if layer["self_kv"])
+
+    @property
+    def cross_kv_layers(self):
+        return tuple(index for index, layer in enumerate(self.layers) if layer["pinyin_mhca"])
 
 
 class PostModelConfig(PretrainedConfig):

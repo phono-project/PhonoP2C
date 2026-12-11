@@ -37,10 +37,12 @@ class _CrossKvProjector(torch.nn.Module):
     def __init__(self, pre_model):
         super().__init__()
         self.layers = pre_model.layers
+        self.cross_kv_layers = pre_model.cross_kv_layers
 
     def forward(self, post_hidden):
         return torch.stack(
-            [torch.stack(layer["mhca"].project_kv(post_hidden)) for layer in self.layers]
+            [torch.stack(self.layers[index]["mhca"].project_kv(post_hidden))
+             for index in self.cross_kv_layers]
         )
 
 
@@ -355,7 +357,7 @@ def run_export(task_cfg: DictConfig) -> None:
     pre_self_head_dim = pre_cfg.attn_dim // pre_cfg.mhsa_heads
     dummy_pre1_kv_cache = torch.zeros(
         (
-            pre_cfg.mhsa_layers,
+            len(pre_model.self_kv_layers),
             2,
             1,
             pre_cfg.max_seqlen,
@@ -367,7 +369,7 @@ def run_export(task_cfg: DictConfig) -> None:
     )
     dummy_pre2_kv_cache = torch.zeros(
         (
-            pre_cfg.mhsa_layers,
+            len(pre_model.self_kv_layers),
             2,
             beam_size,
             pre_cfg.max_seqlen,

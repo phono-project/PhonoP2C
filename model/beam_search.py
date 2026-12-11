@@ -31,11 +31,11 @@ def create_pre_kv_cache(pre_model, batch_size: int, device: torch.device, dtype:
 
     Shape: [layers, 2, B, pre_max_seqlen, pre_nheads, pre_head_dim].
     """
-    nheads = pre_model.layers[0]["mhsa"].num_heads
-    head_dim = pre_model.layers[0]["mhsa"].head_dim
+    nheads = pre_model.config.mhsa_heads
+    head_dim = pre_model.config.attn_dim // nheads
     pre_max = pre_model.max_seqlen
     return torch.zeros(
-        (pre_model.num_layers, 2, batch_size, pre_max, nheads, head_dim),
+        (len(pre_model.self_kv_layers), 2, batch_size, pre_max, nheads, head_dim),
         device=device,
         dtype=dtype,
     )
