@@ -54,9 +54,9 @@ def _pick_golden_choice(count_chinese: int, text: str, epoch: int) -> int:
 
 
 def _select_suffix(text_list, pinyin_list, labels, online_cfg, epoch):
-    """Choose a (sel, end, suffix_text, pinyin_slice) for one sample.
+    """Choose (prefix_text, suffix_text, pinyin_slice) for one sample.
 
-    prefix = segments[0:sel]; suffix = segments[sel:end] (consecutive Chinese).
+    prefix = segments[0:sel] unless context is disabled; suffix = segments[sel:end] (consecutive Chinese).
     The flat pinyin slice is derived from the Chinese-segment character
     offsets, so it works for both character- and word-level segmentation.
     """
@@ -71,10 +71,12 @@ def _select_suffix(text_list, pinyin_list, labels, online_cfg, epoch):
         k = random.randint(1, count_chinese)
 
     if random.random() < no_context_prob:
-        sel, end, ch_off = select_span(labels, k, "bidirectional")
+        sel, end, _ = select_span(labels, k, "bidirectional")
+        prefix_text = ""
     else:
         direction = "forward" if random.random() < forward_prob else "backward"
-        sel, end, ch_off = select_span(labels, k, direction)
+        sel, end, _ = select_span(labels, k, direction)
+        prefix_text = "".join(text_list[:sel])
 
     suffix_text = "".join(text_list[sel:end])
 
@@ -86,7 +88,7 @@ def _select_suffix(text_list, pinyin_list, labels, online_cfg, epoch):
     assert len(pinyin_slice) == len(suffix_text), (
         f"pinyin/text misalignment: {len(pinyin_slice)} vs {len(suffix_text)}"
     )
-    return sel, end, suffix_text, pinyin_slice
+    return prefix_text, suffix_text, pinyin_slice
 
 
 def _build_two_phase(tokenizer, prefix_text, suffix_text):
@@ -120,7 +122,7 @@ def _build_two_phase(tokenizer, prefix_text, suffix_text):
 
 
 def transform_pinyin_predict_train(batch, tokenizer: P2CTokenizer, aug_cfg=None,
-                                   online_policy=None, epoch=None):
+                                   online_policy=None, epoch=None, term_dictionary=None):
     full_prefix_list = []
     prefix_ids_list = []
     suffix_ids_list = []
@@ -128,6 +130,7 @@ def transform_pinyin_predict_train(batch, tokenizer: P2CTokenizer, aug_cfg=None,
     postfix_ids_list = []
     targets_ids_list = []
     prefix_lengths_list = []
+    retrieval = []
 
     aug_cfg = aug_cfg or {}
     online_cfg = online_policy if isinstance(online_policy, dict) else {}
@@ -143,11 +146,9 @@ def transform_pinyin_predict_train(batch, tokenizer: P2CTokenizer, aug_cfg=None,
         if count_chinese < 1:
             continue
 
-        sel, end, suffix_text, pinyin_slice = _select_suffix(
+        prefix_text, suffix_text, pinyin_slice = _select_suffix(
             text_list, pinyin_list, labels, online_cfg, epoch
         )
-
-        prefix_text = "".join(text_list[:sel])
 
         pinyin_segments = sample_pinyin_list(
             pinyin_slice, suffix_text, tokenizer, heteronym_confusion_p
@@ -167,6 +168,8 @@ def transform_pinyin_predict_train(batch, tokenizer: P2CTokenizer, aug_cfg=None,
         postfix_ids_list.append(postfix_ids)
         targets_ids_list.append(target_ids)
         prefix_lengths_list.append(prefix_len)
+        if term_dictionary is not None:
+            retrieval.append(term_dictionary.recall(prefix_text, pinyin_segments))
 
     return {
         "full_prefix_ids": full_prefix_list,
@@ -176,10 +179,11 @@ def transform_pinyin_predict_train(batch, tokenizer: P2CTokenizer, aug_cfg=None,
         "postfix_ids": postfix_ids_list,
         "target_ids": targets_ids_list,
         "prefix_lengths": prefix_lengths_list,
+        **({"retrieval_terms": retrieval} if term_dictionary is not None else {}),
     }
 
 
-def transform_pinyin_predict_val(batch, tokenizer: P2CTokenizer, aug_cfg=None):
+def transform_pinyin_predict_val(batch, tokenizer: P2CTokenizer, aug_cfg=None, term_dictionary=None):
     """Validation transform — prefix/suffix/pinyin were materialized offline."""
     full_prefix_list = []
     prefix_ids_list = []
@@ -188,6 +192,7 @@ def transform_pinyin_predict_val(batch, tokenizer: P2CTokenizer, aug_cfg=None):
     postfix_ids_list = []
     targets_ids_list = []
     prefix_lengths_list = []
+    retrieval = []
 
     for prefix_text, suffix_text, pinyin_json in zip(
         batch["prefix"], batch["suffix"], batch["pinyin"]
@@ -207,6 +212,8 @@ def transform_pinyin_predict_val(batch, tokenizer: P2CTokenizer, aug_cfg=None):
         postfix_ids_list.append(postfix_ids)
         targets_ids_list.append(target_ids)
         prefix_lengths_list.append(prefix_len)
+        if term_dictionary is not None:
+            retrieval.append(term_dictionary.recall(prefix_text, pinyin_flat))
 
     return {
         "full_prefix_ids": full_prefix_list,
@@ -216,11 +223,12 @@ def transform_pinyin_predict_val(batch, tokenizer: P2CTokenizer, aug_cfg=None):
         "postfix_ids": postfix_ids_list,
         "target_ids": targets_ids_list,
         "prefix_lengths": prefix_lengths_list,
+        **({"retrieval_terms": retrieval} if term_dictionary is not None else {}),
     }
 
 
 # Collate functions
-def make_collate_fn():
+def make_collate_fn(include_term_hits=False):
     """NJT collate for efficient training.
 
     Returns:
@@ -245,7 +253,7 @@ def make_collate_fn():
             tensor_list = [torch.tensor(ids, dtype=torch.long) for ids in id_lists]
             return torch.nested.nested_tensor(tensor_list, layout=torch.jagged)
 
-        return {
+        result = {
             "full_prefix_ids_njt": _to_njt(full_prefix_list),
             "prefix_ids_njt": _to_njt(prefix_ids_list),
             "suffix_ids_njt": _to_njt(suffix_ids_list),
@@ -255,7 +263,54 @@ def make_collate_fn():
             "prefix_lengths": prefix_lengths,
         }
 
+        if "retrieval_terms" in batch[0]:
+            hits = [sample["retrieval_terms"] for sample in batch]
+            result.update(collate_terms(hits))
+            if include_term_hits:
+                result["retrieval_terms"] = hits
+        return result
+
     return collate_fn
+
+
+def collate_terms(samples):
+    char_ids = []
+    pinyin_ids = []
+    positions = []
+    # Two partitions of the same flat tokens. Each dummy is a word of its own.
+    word_offsets = [0]
+    sample_offsets = [0]
+    term_ids = []
+    for hits in samples:
+        char_ids.append(0)
+        pinyin_ids.append(0)
+        positions.append(0)
+        word_offsets.append(len(char_ids))
+        for term_id, chars, sounds, start in hits:
+            char_ids.extend(chars)
+            pinyin_ids.extend(sounds)
+            positions.extend(range(start + 1, start + len(chars) + 1))
+            word_offsets.append(len(char_ids))
+            term_ids.append(term_id)
+        sample_offsets.append(len(char_ids))
+    return {key: torch.tensor(values, dtype=torch.long) for key, values in (
+        ("term_char_ids", char_ids), ("term_pinyin_ids", pinyin_ids),
+        ("term_positions", positions), ("term_word_offsets", word_offsets),
+        ("term_sample_offsets", sample_offsets), ("term_ids", term_ids),
+    )}
+
+
+def term_model_inputs(batch, device):
+    names = ("term_char_ids", "term_pinyin_ids", "term_positions", "term_sample_offsets", "term_word_offsets")
+    samples = batch["term_sample_offsets"].diff()
+    words = batch["term_word_offsets"]
+    # FlashAttention has a CUDA grid limit on sequence count and substantial
+    # per-sequence backward workspace. Cut only at whole word boundaries.
+    block = 8192
+    chunks = tuple((i, min(i + block, len(words) - 1), int(words[i]), int(words[min(i + block, len(words) - 1)]))
+                   for i in range(0, len(words) - 1, block))
+    return (*(batch[name].to(device) for name in names), int(samples.min()), int(samples.max()),
+            int(words.diff().max()), chunks)
 
 
 def create_dataset(data_path: str, keep_in_memory=False):
@@ -263,11 +318,12 @@ def create_dataset(data_path: str, keep_in_memory=False):
 
 
 class P2CStreamingDataset(StreamingDataset):
-    def __init__(self, local, tokenizer, aug_cfg, online_policy, **kwargs):
+    def __init__(self, local, tokenizer, aug_cfg, online_policy, term_dictionary=None, **kwargs):
         super().__init__(local=local, **kwargs)
         self.tokenizer = tokenizer
         self.aug_cfg = aug_cfg
         self.online_policy = online_policy
+        self.term_dictionary = term_dictionary
 
     def __getitem__(self, idx):
         sample = super().__getitem__(idx)
@@ -276,6 +332,7 @@ class P2CStreamingDataset(StreamingDataset):
             self.tokenizer,
             self.aug_cfg,
             self.online_policy,
+            term_dictionary=self.term_dictionary,
             epoch=self.next_epoch - 1,  # start with 1, next_epoch -1 means start with 0
         )
         return {k: v[0] for k, v in result.items()}

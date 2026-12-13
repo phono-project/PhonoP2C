@@ -16,6 +16,8 @@ from typing import NamedTuple
 import torch
 import torch.nn as nn
 
+from model.model import TermMemory
+
 
 class TrainOutput(NamedTuple):
     """Result of one wrapper forward step.
@@ -43,10 +45,19 @@ class PhonoP2CTrainWrapper(nn.Module):
     wrapper; the pre and post models stay individually saveable.
     """
 
-    def __init__(self, pre_model, post_model, loss_fn, unconditional_loss_lambda=1.0):
+    def __init__(self, pre_model, post_model, loss_fn, unconditional_loss_lambda=1.0, terms_model=None):
         super().__init__()
         self.pre_model = pre_model
         self.post_model = post_model
+        self.terms_model = terms_model
+        self.text_embed = None
+        self.pinyin_embed = None
+        if pre_model.config.split_embeddings:
+            width = pre_model.config.model_dim
+            self.text_embed = nn.Embedding(pre_model.config.vocab_size, width)
+            self.pinyin_embed = nn.Embedding(post_model.config.vocab_size, width)
+            nn.init.normal_(self.text_embed.weight, std=0.02)
+            nn.init.normal_(self.pinyin_embed.weight, std=0.02)
         self.loss_fn = loss_fn
         self.unconditional_loss_lambda = unconditional_loss_lambda
 
@@ -57,29 +68,73 @@ class PhonoP2CTrainWrapper(nn.Module):
             return logits.sum() * 0.0
         return self.loss_fn(logits, targets)
 
+    @torch.compiler.disable(recursive=False)
+    def _encode_words(self, features, words, max_word, chunks):
+        # Keep the variable-length loop outside Dynamo. The encoder itself
+        # is compiled once for dynamic chunk sizes.
+        parts = [self.terms_model(features[start:end], words[i:j+1] - start, 1, max_word)
+                 for i, j, start, end in chunks]
+        return tuple(tuple(torch.cat(items, dim=0) for items in zip(*slot)) for slot in zip(*parts))
+
+    def _term_memory(self, term_inputs):
+        chars, pinyin, positions, samples, words, min_sample, max_sample, max_word, chunks = term_inputs
+        dummy_indices = samples[:-1]
+        features = torch.cat((self.text_embed(chars), self.pinyin_embed(pinyin)), dim=-1)
+        features = features.index_fill(0, dummy_indices, 0)
+        projected = self._encode_words(features, words, max_word, chunks)
+        kv = tuple((k.index_fill(0, dummy_indices, 0), v.index_fill(0, dummy_indices, 0))
+                   for k, v in projected)
+        # Word-local RoPE above. Cross attention sees the original sample coordinates.
+        return TermMemory(kv, positions, samples, min_sample, max_sample)
+
+    def prepare_decode(self, pinyin, term_inputs):
+        pinyin_kv = self.post_model(self.pinyin_embed(pinyin))
+        if self.terms_model is None:
+            return pinyin_kv, self.post_model.logits_mask[pinyin], None
+        terms = self._term_memory(term_inputs)
+        keys = torch.arange(terms.max_seqlen, device=pinyin.device)
+        mask = keys[None, :] < (terms.offsets[1:] - terms.offsets[:-1])[:, None]
+        indices = (terms.offsets[:-1, None] + keys).masked_fill(~mask, 0)
+        kv = tuple((k[indices], v[indices]) for k, v in terms.kv)
+        return pinyin_kv, self.post_model.logits_mask[pinyin], TermMemory(
+            kv, terms.positions[indices], mask=mask
+        )
+
     def forward(self, flat_prefix_ids, prefix_offsets, flat_suffix_ids, suffix_offsets,
                 flat_postfix_ids, flat_uncond_target, flat_target_ids, prefix_lens,
                 min_sl_prefix, max_sl_prefix, min_sl_suffix, max_sl_suffix,
-                min_sl_full, max_sl_full):
+                min_sl_full, max_sl_full, term_inputs=None):
+        prefix = flat_prefix_ids if self.text_embed is None else self.text_embed(flat_prefix_ids)
+        suffix = flat_suffix_ids if self.text_embed is None else self.text_embed(flat_suffix_ids)
         # Pass 1: unconditional decoder forward over the (padded) prefix.
         logits_uncond, past_kv = self.pre_model(
-            flat_prefix_ids, offsets=prefix_offsets,
+            prefix, offsets=prefix_offsets,
             min_seqlen=min_sl_prefix, max_seqlen=max_sl_prefix,
         )
 
-        # Encoder: pinyin -> hidden states + logits mask.
-        post_hidden, post_mask = self.post_model(
-            flat_postfix_ids, input_offsets=suffix_offsets,
-            min_seqlen=min_sl_suffix, max_seqlen=max_sl_suffix,
-        )
+        pinyin_kv = None
+        term_memory = None
+        post_hidden = None
+        if self.text_embed is None:
+            post_hidden, post_mask = self.post_model(
+                flat_postfix_ids, input_offsets=suffix_offsets,
+                min_seqlen=min_sl_suffix, max_seqlen=max_sl_suffix,
+            )
+        else:
+            pinyin_kv = self.post_model(
+                self.pinyin_embed(flat_postfix_ids), input_offsets=suffix_offsets,
+                min_seqlen=min_sl_suffix, max_seqlen=max_sl_suffix,
+            )
+            post_mask = self.post_model.logits_mask[flat_postfix_ids]
+            if self.terms_model is not None:
+                term_memory = self._term_memory(term_inputs)
 
-        # Pass 2: conditional decoder forward (cross-attention + masked logits).
         logits_cond, _ = self.pre_model(
-            flat_suffix_ids, offsets=suffix_offsets,
+            suffix, offsets=suffix_offsets,
             min_seqlen=min_sl_suffix, max_seqlen=max_sl_suffix,
             past_kv=past_kv, prefix_lens=prefix_lens,
             min_seqlen_full=min_sl_full, max_seqlen_full=max_sl_full,
-            post_hidden=post_hidden, logits_mask=post_mask,
+            post_hidden=post_hidden, cross_kv=pinyin_kv, logits_mask=post_mask, term_memory=term_memory,
         )
 
         flat_uncond = logits_uncond.values()

@@ -25,6 +25,8 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from model.model import TermMemory
+
 
 def create_pre_kv_cache(pre_model, batch_size: int, device: torch.device, dtype: torch.dtype):
     """Allocate the self-attention KV cache for the pre (decoder) model.
@@ -61,6 +63,8 @@ def beam_search_batch(
     beam_width: int = 3,
     device: Optional[torch.device] = None,
     dtype: Optional[torch.dtype] = None,
+    retrieval_model=None,
+    term_inputs=None,
 ):
     """Batched fixed-length beam search over ``B`` samples (same pinyin length).
 
@@ -93,22 +97,28 @@ def beam_search_batch(
     pinyin_t = torch.tensor(pinyin_ids_batch, dtype=torch.long, device=device)  # [B, T]
 
     # 1. Encode pinyin once (batched).
-    post_hidden, post_mask = post_model(pinyin_t)  # [B, T, dim], [B, T, C]
+    embed = retrieval_model.text_embed if retrieval_model is not None else lambda ids: ids
+    cross_kv = term_memory = post_hidden = None
+    if retrieval_model is None:
+        post_hidden, post_mask = post_model(pinyin_t)
+    else:
+        cross_kv, post_mask, term_memory = retrieval_model.prepare_decode(pinyin_t, term_inputs)
 
     # 2. Prefill prefix[:-1] (right-padded, uniform position 0).
     cache = create_pre_kv_cache(pre_model, B, device, dtype)
     if P_max > 1:
         _, cache = pre_model(
-            prefix_t[:, :-1], kv_cache_memory=cache,
+            embed(prefix_t[:, :-1]), kv_cache_memory=cache,
             current_seqlen=torch.zeros(B, dtype=torch.long, device=device),
         )
 
     # 3. Step 0: each sample's last prefix token predicts its first target char.
     step0 = torch.tensor([p[-1] for p in prefix_ids_batch], dtype=torch.long, device=device).unsqueeze(1)  # [B, 1]
     logits, cache = pre_model(
-        step0, kv_cache_memory=cache,
+        embed(step0), kv_cache_memory=cache,
         current_seqlen=prefix_lens - 1,
-        post_hidden=post_hidden, post_position_offset=1, cross_q_pos_start=0,
+        post_hidden=post_hidden, cross_kv=cross_kv, term_memory=term_memory,
+        post_position_offset=1, cross_q_pos_start=0,
         logits_mask=post_mask[:, 0:1],
     )  # [B, 1, C]
     lp = F.log_softmax(logits[:, 0, :], dim=-1)  # [B, C]
@@ -117,7 +127,16 @@ def beam_search_batch(
 
     # 4. Expand to B*beam_width and decode the remaining characters.
     cache = cache.repeat_interleave(beam_width, dim=2)
-    post_hidden = post_hidden.repeat_interleave(beam_width, dim=0)
+    if retrieval_model is None:
+        post_hidden = post_hidden.repeat_interleave(beam_width, dim=0)
+    else:
+        cross_kv = tuple(tuple(t.repeat_interleave(beam_width, dim=0) for t in slot) for slot in cross_kv)
+    if term_memory is not None:
+        term_memory = TermMemory(
+            tuple(tuple(t.repeat_interleave(beam_width, dim=0) for t in slot) for slot in term_memory.kv),
+            term_memory.positions.repeat_interleave(beam_width, dim=0),
+            mask=term_memory.mask.repeat_interleave(beam_width, dim=0),
+        )
     post_mask = post_mask.repeat_interleave(beam_width, dim=0)
 
     b_idx = torch.arange(B, device=device)[:, None]  # [B, 1]
@@ -126,9 +145,10 @@ def beam_search_batch(
         flat_prev = beam_ids[:, :, -1].reshape(-1, 1)  # [B*beam_width, 1]
         cur_pos = (prefix_lens - 1 + j).repeat_interleave(beam_width)  # [B*beam_width]
         logits, cache = pre_model(
-            flat_prev, kv_cache_memory=cache,
+            embed(flat_prev), kv_cache_memory=cache,
             current_seqlen=cur_pos,
-            post_hidden=post_hidden, post_position_offset=1, cross_q_pos_start=j,
+            post_hidden=post_hidden, cross_kv=cross_kv, term_memory=term_memory,
+            post_position_offset=1, cross_q_pos_start=j,
             logits_mask=post_mask[:, j:j + 1],
         )  # [B*beam_width, 1, C]
         lp = F.log_softmax(logits[:, 0, :], dim=-1).view(B, beam_width, -1)  # [B, beam_width, C]

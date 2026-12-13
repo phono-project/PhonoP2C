@@ -176,3 +176,24 @@ def test_chinese_segment_char_prefixes():
     labels = [CHINESE_LABEL, CHINESE_LABEL, CHINESE_LABEL, 2, CHINESE_LABEL]
     prefix = chinese_segment_char_prefixes(text_list, labels)
     assert prefix == [0, 2, 3, 5, 5, 6]
+
+
+def test_no_context_hides_prefix_from_model_and_retrieval(tokenizer, monkeypatch):
+    from unittest.mock import Mock
+    from datasets_pipeline import dataset
+
+    monkeypatch.setattr(dataset, "_pick_golden_choice", lambda *args: 2)
+    sample = _sample(["我", "，", "你", "好"], ["wo", "ni", "hao"], [1, 2, 1, 1])
+    dictionary = Mock()
+    out = dataset.transform_pinyin_predict_train(
+        {key: [value] for key, value in sample.items()}, tokenizer,
+        online_policy={"strategy": "golden-sequence", "no_context_prob": 1.0},
+        epoch=0, term_dictionary=dictionary,
+    )
+    bos = tokenizer.spec_tokens.bos_token
+    assert out["full_prefix_ids"] == out["prefix_ids"] == [[bos]]
+    assert out["prefix_lengths"] == [0]
+    assert out["uncond_target_ids"] == [[-100]]
+    assert out["suffix_ids"][0][0] == bos
+    assert tokenizer.ids_to_text(out["target_ids"][0]) == "你好"
+    dictionary.recall.assert_called_once_with("", ["ni", "hao"])

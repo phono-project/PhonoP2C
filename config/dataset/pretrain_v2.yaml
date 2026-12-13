@@ -4,6 +4,12 @@
 # train task (dataset paths, online policy, augmentation).
 
 dataset_dir: "./datasets/pretrain_v2"
+dict_dir: "./datasets/dict_v1"
+term_retrieval:
+  max_terms: 64
+  max_sequence_length: 256  # Includes one dummy position.
+  order: length_desc
+  abbreviation_max_word_length: 3
 vocabs_config: "./vocabs/config.yaml"
 train_dir_mds: "${dataset.dataset_dir}/train"
 val_dir: "${dataset.dataset_dir}/val"

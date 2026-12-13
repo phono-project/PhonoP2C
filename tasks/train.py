@@ -11,11 +11,14 @@ individually.
 
 import os
 import logging
+from collections import Counter
 
 import torch
 import torch.distributed as dist
 import bitsandbytes as bnb
 from transformers import get_wsd_schedule
+from safetensors.torch import load_file, save_file
+import numpy as np
 import wandb
 from streaming import StreamingDataLoader
 from omegaconf import DictConfig, OmegaConf
@@ -36,7 +39,9 @@ from datasets_pipeline import (
     transform_pinyin_predict_val,
     P2CStreamingDataset,
 )
-from model.config import build_configs_from_dict
+from datasets_pipeline.dataset import collate_terms, term_model_inputs
+from datasets_pipeline.term_retrieval import TermDictionary
+from model.config import build_configs_from_dict, build_terms_config
 from model.convnext import ConvNeXtV2Block1d
 from model.model import PhonoP2CPreModel, PhonoP2CPostModel
 from model.wrapper import PhonoP2CTrainWrapper
@@ -146,6 +151,12 @@ class Trainer:
 
         # Model config
         self.pre_cfg, self.post_cfg = build_model_configs(cfg, self.tokenizer)
+        self.terms_model = None
+        self.term_dictionary = None
+        self.term_frequencies = Counter()
+        terms_cfg = build_terms_config(OmegaConf.to_container(cfg.model, resolve=True), self.pre_cfg)
+        if terms_cfg is not None:
+            self.terms_model = PhonoP2CPostModel(terms_cfg).to(self.device)
 
         # Build logits mask
         if self.is_main:
@@ -172,14 +183,24 @@ class Trainer:
             self.pre_model = PhonoP2CPreModel.from_pretrained(pre_path).to(self.device)
             self.post_model = PhonoP2CPostModel.from_pretrained(post_path).to(self.device)
             self.post_model.logits_mask = logits_mask
+            if self.terms_model is not None:
+                self.terms_model = PhonoP2CPostModel.from_pretrained(
+                    os.path.join(load_from, "terms_model")
+                ).to(self.device)
             if self.is_main:
                 print(f"Loaded model parameters from {load_from}")
 
         total_params = (sum(p.numel() for p in self.pre_model.parameters()) +
                         sum(p.numel() for p in self.post_model.parameters()))
+        if self.terms_model is not None:
+            total_params += sum(p.numel() for p in self.terms_model.parameters())
+        if self.pre_cfg.split_embeddings:
+            total_params += (self.pre_cfg.vocab_size + self.post_cfg.vocab_size) * self.pre_cfg.model_dim
         if self.is_main:
             print(f"Pre model:  {sum(p.numel() for p in self.pre_model.parameters()) / 1e6:.2f}M params")
             print(f"Post model: {sum(p.numel() for p in self.post_model.parameters()) / 1e6:.2f}M params")
+            if self.terms_model is not None:
+                print(f"Terms model: {sum(p.numel() for p in self.terms_model.parameters()) / 1e6:.2f}M params")
             print(f"Total:      {total_params / 1e6:.2f}M params")
 
         # Float8 acceleration
@@ -187,12 +208,18 @@ class Trainer:
             fp8_config = Float8LinearConfig(pad_inner_dim=True)
             self.pre_model = convert_to_float8_training(self.pre_model, module_filter_fn=module_filter_fn, config=fp8_config)
             self.post_model = convert_to_float8_training(self.post_model, module_filter_fn=module_filter_fn, config=fp8_config)
+            if self.terms_model is not None:
+                self.terms_model = convert_to_float8_training(
+                    self.terms_model, module_filter_fn=module_filter_fn, config=fp8_config
+                )
 
         # Gradient checkpointing: recompute layer activations in backward to
         # cut peak activation memory, letting a larger batchsize fill the ALUs.
         if cfg.system.get("gradient_checkpointing", False) and not self.distributed.is_distributed:
             self.pre_model.gradient_checkpointing = True
             self.post_model.gradient_checkpointing = True
+            if self.terms_model is not None:
+                self.terms_model.gradient_checkpointing = True
         elif cfg.system.get("gradient_checkpointing", False) and self.is_main:
             print(
                 "WARNING: gradient checkpointing is disabled under DDP: PyTorch 2.13 "
@@ -216,9 +243,15 @@ class Trainer:
         self.unconditional_loss_lambda = cfg.task.get("unconditional_loss_lambda", 1.0)
 
         # Two-pass training wrapper
-        self.model = PhonoP2CTrainWrapper(
-            self.pre_model, self.post_model, self.loss_fn, self.unconditional_loss_lambda
-        )
+        self.train_wrapper = PhonoP2CTrainWrapper(
+            self.pre_model, self.post_model, self.loss_fn, self.unconditional_loss_lambda,
+            terms_model=self.terms_model,
+        ).to(self.device)
+        if load_from and self.pre_cfg.split_embeddings:
+            emb = load_file(os.path.join(load_from, "embeddings.safetensors"))
+            self.train_wrapper.text_embed.load_state_dict({"weight": emb["text"]})
+            self.train_wrapper.pinyin_embed.load_state_dict({"weight": emb["pinyin"]})
+        self.model = self.train_wrapper
 
         # Compile the wrapped forward pass
         if cfg.task.compile_model:
@@ -226,6 +259,8 @@ class Trainer:
             import torch._dynamo.config as dynamo_config
             dynamo_config.capture_scalar_outputs = True
             dynamo_config.capture_dynamic_output_shape_ops = True
+            if self.terms_model is not None:
+                self.terms_model.compile(mode=mode, dynamic=True)
             self.model = torch.compile(self.model, mode=mode, dynamic=True)
 
         if self.distributed.is_distributed:
@@ -255,11 +290,20 @@ class Trainer:
         self.online_policy = OmegaConf.to_container(cfg.dataset.online_policy, resolve=True) if cfg.dataset.get("online_policy") else {}
         self.aug_cfg = OmegaConf.to_container(cfg.dataset.augmentation, resolve=True) if cfg.dataset.get("augmentation") else {}
 
+        if self.terms_model is not None:
+            self.term_dictionary = TermDictionary(
+                cfg.dataset.dict_dir, self.tokenizer,
+                **OmegaConf.to_container(cfg.dataset.term_retrieval, resolve=True),
+            )
+            if self.is_main:
+                print(f"Dictionary: {self.term_dictionary.size:,} encodable entries")
+
         self.train_ds = P2CStreamingDataset(
             local=cfg.dataset.train_dir_mds,
             tokenizer=self.tokenizer,
             aug_cfg=self.aug_cfg,
             online_policy=self.online_policy,
+            term_dictionary=self.term_dictionary,
             shuffle=True,
             shuffle_algo=cfg.dataset.shuffle.algo,
             shuffle_block_size=cfg.dataset.shuffle.blocksize,
@@ -285,7 +329,7 @@ class Trainer:
         # Validation dataset
         self.val_ds = create_dataset(cfg.dataset.val_dir, keep_in_memory=cfg.system.keep_in_memory)
         self.val_ds.set_transform(
-            lambda batch: transform_pinyin_predict_val(batch, self.tokenizer, None)
+            lambda batch: transform_pinyin_predict_val(batch, self.tokenizer, None, self.term_dictionary)
         )
         self.val_sampler = DistributedEvalSampler(
             self.val_ds,
@@ -297,7 +341,7 @@ class Trainer:
             batch_size=cfg.task.batchsize,
             sampler=self.val_sampler,
             pin_memory=True,
-            collate_fn=make_collate_fn(),
+            collate_fn=make_collate_fn(include_term_hits=True),
             num_workers=cfg.system.num_workers,
         )
 
@@ -333,6 +377,12 @@ class Trainer:
 
         param_groups = get_optimizer_params(self.pre_model, cfg.task.weight_decay) + \
                        get_optimizer_params(self.post_model, cfg.task.weight_decay)
+        if self.terms_model is not None:
+            param_groups += get_optimizer_params(self.terms_model, cfg.task.weight_decay)
+        if self.pre_cfg.split_embeddings:
+            for module in (self.train_wrapper.text_embed, self.train_wrapper.pinyin_embed):
+                param_groups += get_optimizer_params(module, cfg.task.weight_decay)
+
 
         if cfg.task.optimizer == "adamw":
             if cfg.system.optim_8bit:
@@ -415,6 +465,13 @@ class Trainer:
 
             pre_to_save.save_pretrained(os.path.join(save_path, "pre_model"), safe_serialization=True)
             post_to_save.save_pretrained(os.path.join(save_path, "post_model"), safe_serialization=True)
+            if self.terms_model is not None:
+                self.terms_model.save_pretrained(os.path.join(save_path, "terms_model"), safe_serialization=True)
+            if self.pre_cfg.split_embeddings:
+                save_file({
+                    "text": self.train_wrapper.text_embed.weight.detach().cpu(),
+                    "pinyin": self.train_wrapper.pinyin_embed.weight.detach().cpu(),
+                }, os.path.join(save_path, "embeddings.safetensors"))
 
             optim_path = os.path.join(save_path, "optim_state")
             os.makedirs(optim_path, exist_ok=True)
@@ -460,6 +517,7 @@ class Trainer:
             flat_postfix, flat_uncond_target, flat_target_ids, prefix_lens,
             min_sl_prefix, max_sl_prefix, min_sl_suffix, max_sl_suffix,
             min_sl_full, max_sl_full,
+            term_inputs=term_model_inputs(batch, self.device) if self.terms_model is not None else None,
         )
 
         return out, flat_target_ids, suffix_offsets, flat_uncond_target
@@ -508,14 +566,15 @@ class Trainer:
                 # every validation target (and its backing storage) in VRAM.
                 # Stride each rank's interleaved partition locally so beam
                 # work stays balanced even when stride and world size overlap.
-                for prefix_t, postfix_t, target_t in zip(
+                for index, (prefix_t, postfix_t, target_t) in enumerate(zip(
                     batch["full_prefix_ids_njt"].unbind(),
                     batch["postfix_ids_njt"].unbind(),
                     batch["target_ids_njt"].unbind(),
-                ):
+                )):
                     if local_sample_index % self.beam_stride == 0:
                         beam_samples.append(
-                            (prefix_t.tolist(), postfix_t.tolist(), target_t.tolist())
+                            (prefix_t.tolist(), postfix_t.tolist(), target_t.tolist(),
+                             batch["retrieval_terms"][index] if self.terms_model is not None else None)
                         )
                     local_sample_index += 1
 
@@ -523,8 +582,8 @@ class Trainer:
 
         # Group by pinyin length so each beam-search batch is rectangular.
         beam_groups: dict[int, list] = {}
-        for prefix, pinyin, target in beam_samples:
-            beam_groups.setdefault(len(pinyin), []).append((prefix, pinyin, target))
+        for prefix, pinyin, target, hits in beam_samples:
+            beam_groups.setdefault(len(pinyin), []).append((prefix, pinyin, target, hits))
 
         # Standalone progress bar for the beam-search metric.
         beam_dtype = torch.bfloat16 if self.use_amp else None
@@ -540,9 +599,13 @@ class Trainer:
                 pinyins = [c[1] for c in chunk]
                 targets = torch.tensor([c[2] for c in chunk], device=self.device)
                 with torch.amp.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.use_amp):
+                    term_inputs = (term_model_inputs(collate_terms([c[3] for c in chunk]), self.device)
+                                   if self.terms_model is not None else None)
                     _, beam_ids = beam_search_batch(
                         pre_model, post_model, prefixes, pinyins,
                         beam_width=self.beam_width, device=self.device, dtype=beam_dtype,
+                        retrieval_model=self.train_wrapper if self.pre_cfg.split_embeddings else None,
+                        term_inputs=term_inputs,
                     )
                 beam_acc.update_batch(beam_ids, targets)
                 progress.update(beam_task, advance=len(chunk))
@@ -606,6 +669,30 @@ class Trainer:
             wandb.log(log_data, step=global_step)
 
         return avg_val_loss, m
+
+    def _retrieval_metrics(self, batch, target_tokens, step):
+        if self.term_dictionary is None or not self.log_cfg.log_with_wandb:
+            return {}
+        term_ids = batch["term_ids"]
+        self.term_frequencies.update(term_ids.tolist())
+        count = target_tokens.new_tensor(term_ids.numel())
+        if self.distributed.is_distributed:
+            dist.all_reduce(count, op=dist.ReduceOp.SUM)
+        metrics = {"train/retrieval_terms_per_char": (count / target_tokens.clamp_min(1)).item()}
+        interval = self.log_cfg.histogram_interval
+        if interval > 0 and step % interval == 0:
+            counts = np.zeros(self.term_dictionary.size, dtype=np.int64)
+            if self.term_frequencies:
+                ids, freq = zip(*self.term_frequencies.items())
+                counts[list(ids)] = freq
+            self.term_frequencies.clear()
+            if self.distributed.is_distributed:
+                reduced = torch.from_numpy(counts).to(self.device)
+                dist.reduce(reduced, dst=0, op=dist.ReduceOp.SUM)
+                counts = reduced.cpu().numpy()
+            if self.is_main:
+                metrics["train/retrieval_term_frequency"] = wandb.Histogram(counts)
+        return metrics
 
     def train(self):
         # Validation intentionally bypasses the DDP wrapper: rank shards can
@@ -680,7 +767,7 @@ class Trainer:
                     loss_for_backward.backward()
 
                     if cfg.task.gradient_clip_val > 0:
-                        all_params = list(self.pre_model.parameters()) + list(self.post_model.parameters())
+                        all_params = self.train_wrapper.parameters()
                         norm = torch.nn.utils.clip_grad_norm_(all_params, cfg.task.gradient_clip_val)
                     else:
                         norm = torch.tensor(0.0, device=self.device)
@@ -716,12 +803,14 @@ class Trainer:
 
                     progress.update(batch_task, advance=1, postfix=f"[red]loss: {scalar_loss:.4f}")
 
+                    retrieval_stats = self._retrieval_metrics(batch, global_token_counts[0], global_step)
                     if self.log_cfg.log_with_wandb and self.is_main:
                         log_data = {
                             "train/loss": scalar_loss,
                             "train/conditional_loss": conditional_loss,
                             "train/adamw_lr": self.optim.param_groups[0]["lr"],
                             "train/grad_norm": grad_norm,
+                            **retrieval_stats,
                         }
                         if self.unconditional_loss_lambda != 0.0:
                             log_data["train/unconditional_loss"] = unconditional_loss

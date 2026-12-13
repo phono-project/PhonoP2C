@@ -31,6 +31,8 @@ inference/export: pass 1 prefill updates the self-attn KV cache in place;
 pass 2 decode reads the cache and cross-attends.
 """
 
+from typing import NamedTuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -73,6 +75,15 @@ def _layer_checkpoint(fn, *args):
     )
 
 
+class TermMemory(NamedTuple):
+    kv: tuple
+    positions: torch.Tensor
+    offsets: torch.Tensor | None = None
+    min_seqlen: int | None = None
+    max_seqlen: int | None = None
+    mask: torch.Tensor | None = None
+
+
 # PhonoP2CPreModel (causal decoder)
 class PhonoP2CPreModel(PreTrainedModel):
     config_class = PreModelConfig
@@ -84,7 +95,7 @@ class PhonoP2CPreModel(PreTrainedModel):
         super().__init__(config)
         dim = config.model_dim
 
-        self.embed = nn.Embedding(config.vocab_size, dim)
+        self.embed = nn.Identity() if config.split_embeddings else nn.Embedding(config.vocab_size, dim)
         self.num_layers = config.mhsa_layers
         self.max_seqlen = config.max_seqlen
         self.gradient_checkpointing = False
@@ -93,6 +104,7 @@ class PhonoP2CPreModel(PreTrainedModel):
         self.cross_kv_layers = config.cross_kv_layers
         self.self_kv_slots = {layer: slot for slot, layer in enumerate(self.self_kv_layers)}
         self.cross_kv_slots = {layer: slot for slot, layer in enumerate(self.cross_kv_layers)}
+        self.term_kv_slots = {layer: slot for slot, layer in enumerate(config.term_kv_layers)}
 
         self.layers = nn.ModuleList()
         for block in config.layers:
@@ -102,8 +114,13 @@ class PhonoP2CPreModel(PreTrainedModel):
                                            config.max_seqlen)
                 layer["norm1"] = nn.RMSNorm(dim)
             if block["pinyin_mhca"]:
-                layer["mhca"] = MHCALayer(dim, config.mhca_attn_dim, config.mhca_heads, config.rope_theta)
+                layer["mhca"] = MHCALayer(dim, config.mhca_attn_dim, config.mhca_heads, config.rope_theta,
+                                          project_encoder=not config.split_embeddings)
                 layer["norm2"] = nn.RMSNorm(dim)
+            if block["term_mhca"]:
+                layer["term_mhca"] = MHCALayer(dim, config.term_mhca_attn_dim, config.term_mhca_heads,
+                                               config.rope_theta, project_encoder=False)
+                layer["term_norm"] = nn.RMSNorm(dim)
             if block["ffn"]:
                 layer["ffn"] = SwiGLU(dim, block["ffn_dim"], dim)
                 layer["norm3"] = nn.RMSNorm(dim)
@@ -112,6 +129,9 @@ class PhonoP2CPreModel(PreTrainedModel):
         self.lm_proj = nn.Linear(dim, config.proj_size, bias=False)
 
         self.post_init()
+        if config.zero_init_term_output:
+            for index in config.term_kv_layers:
+                nn.init.zeros_(self.layers[index]["term_mhca"].out_proj.weight)
 
     def _checkpoint_pass1_layer(self, layer, hidden, offsets, position_ids, min_seqlen, max_seqlen):
         """Unconditional decoder layer block (pass 1), checkpointable."""
@@ -135,7 +155,8 @@ class PhonoP2CPreModel(PreTrainedModel):
 
     def _checkpoint_pass2_layer(self, layer, hidden, offsets, position_ids, past_kv,
                                 self_slot, prefix_lens, min_seqlen_full, max_seqlen_full,
-                                post_hidden, q_pos_ids, kv_pos_ids, min_seqlen, max_seqlen):
+                                post_hidden, q_pos_ids, kv_pos_ids, min_seqlen, max_seqlen,
+                                pinyin_kv, term_memory, term_slot, term_query_positions):
         """Conditional (cross-attended) decoder layer block (pass 2), checkpointable."""
         if "mhsa" in layer:
             residual = hidden
@@ -153,13 +174,22 @@ class PhonoP2CPreModel(PreTrainedModel):
             residual = hidden
             hidden = layer["norm2"](hidden)
             hidden = layer["mhca"](
-                hidden, enc_hidden=post_hidden,
+                hidden, enc_hidden=post_hidden, cross_kv=pinyin_kv,
                 offsets=offsets, post_offsets=offsets,
                 q_position_ids=q_pos_ids, kv_position_ids=kv_pos_ids,
                 min_seqlen_q=min_seqlen, max_seqlen_q=max_seqlen,
                 min_seqlen_kv=min_seqlen, max_seqlen_kv=max_seqlen,
             )
             hidden = hidden + residual
+
+        if "term_mhca" in layer and term_memory is not None:
+            hidden = hidden + layer["term_mhca"](
+                layer["term_norm"](hidden), cross_kv=term_memory.kv[term_slot],
+                offsets=offsets, post_offsets=term_memory.offsets,
+                q_position_ids=term_query_positions, kv_position_ids=term_memory.positions,
+                min_seqlen_q=min_seqlen, max_seqlen_q=max_seqlen,
+                min_seqlen_kv=term_memory.min_seqlen, max_seqlen_kv=term_memory.max_seqlen,
+            )
 
         if "ffn" in layer:
             residual = hidden
@@ -177,7 +207,7 @@ class PhonoP2CPreModel(PreTrainedModel):
                 post_position_offset=None,
                 cross_q_pos_start=None,
                 use_custom_ops=False,
-                return_logits=True, cache_positions=None):
+                return_logits=True, cache_positions=None, term_memory=None):
         """Decoder forward.
 
         NJT path (``offsets`` given):
@@ -218,6 +248,7 @@ class PhonoP2CPreModel(PreTrainedModel):
                     raise ValueError("NJT pass 2 requires prefix_lens (logical prefix lengths).")
                 position_ids = make_suffix_global_positions(prefix_lens, offsets)
                 q_pos_ids, kv_pos_ids = MHCALayer.compute_position_ids(offsets, offsets, prefix_lens)
+                term_query_positions = make_local_position_ids(offsets) if term_memory is not None else None
             else:
                 position_ids = make_local_position_ids(offsets)
 
@@ -226,18 +257,23 @@ class PhonoP2CPreModel(PreTrainedModel):
             for layer_idx, layer in enumerate(self.layers):
                 if using_cross:
                     self_slot = self.self_kv_slots.get(layer_idx)
+                    pinyin_slot = self.cross_kv_slots.get(layer_idx)
+                    pinyin_kv = cross_kv[pinyin_slot] if cross_kv is not None and pinyin_slot is not None else None
+                    term_slot = self.term_kv_slots.get(layer_idx)
                     if self.gradient_checkpointing:
                         hidden = _layer_checkpoint(
                             self._checkpoint_pass2_layer, layer, hidden,
                             offsets, position_ids, past_kv, self_slot,
                             prefix_lens, min_seqlen_full, max_seqlen_full,
                             post_hidden, q_pos_ids, kv_pos_ids, min_seqlen, max_seqlen,
+                            pinyin_kv, term_memory, term_slot, term_query_positions,
                         )
                     else:
                         hidden = self._checkpoint_pass2_layer(
                             layer, hidden, offsets, position_ids, past_kv, self_slot,
                             prefix_lens, min_seqlen_full, max_seqlen_full,
                             post_hidden, q_pos_ids, kv_pos_ids, min_seqlen, max_seqlen,
+                            pinyin_kv, term_memory, term_slot, term_query_positions,
                         )
                 else:
                     if self.gradient_checkpointing:
@@ -326,6 +362,14 @@ class PhonoP2CPreModel(PreTrainedModel):
                     )
                     hidden = hidden + residual
 
+                if using_cross and "term_mhca" in layer and term_memory is not None:
+                    term_slot = self.term_kv_slots[layer_idx]
+                    hidden = hidden + layer["term_mhca"](
+                        layer["term_norm"](hidden), cross_kv=term_memory.kv[term_slot],
+                        q_pos_start=cross_q_start, kv_position_ids=term_memory.positions,
+                        kv_mask=term_memory.mask,
+                    )
+
                 if "ffn" in layer:
                     residual = hidden
                     hidden = layer["norm3"](hidden)
@@ -367,7 +411,13 @@ class PhonoP2CPostModel(PreTrainedModel):
         super().__init__(config)
         dim = config.model_dim
 
-        self.embed = nn.Embedding(config.vocab_size, dim)
+        self.embed = nn.Embedding(config.vocab_size, dim) if config.input_dim is None else None
+        self.input_proj = (nn.Linear(config.input_dim, dim, bias=False)
+                           if config.input_dim is not None and config.input_dim != dim else nn.Identity())
+        self.cross_kv_proj = nn.ModuleList(
+            nn.Linear(dim, 2 * config.cross_kv_dim, bias=False)
+            for _ in range(config.cross_kv_slots)
+        )
         self.use_moe = config.use_moe_ffn
         self.max_seqlen = config.max_seqlen
         self.gradient_checkpointing = False
@@ -441,8 +491,7 @@ class PhonoP2CPostModel(PreTrainedModel):
         self.logits_candidate_mask = valid
         self.sparse_logits = True
 
-    def _forward_jagged(self, hidden, offsets, min_seqlen, max_seqlen):
-        positions = None
+    def _forward_jagged(self, hidden, offsets, min_seqlen, max_seqlen, positions=None):
         valid = None
         is_padded = False
         for layer in self.layers:
@@ -478,23 +527,27 @@ class PhonoP2CPostModel(PreTrainedModel):
                     hidden = self._checkpoint_encoder_layer(*args)
         return hidden[rows, local_columns] if is_padded else hidden
 
-    def forward(self, input_ids, input_offsets=None, min_seqlen=None, max_seqlen=None):
+    def forward(self, input_ids, input_offsets=None, min_seqlen=None, max_seqlen=None,
+                dummy_indices=None, position_ids=None):
         """Encode a pinyin sequence; return hidden states and the logits mask.
 
         NJT path: returns (hidden [total_tokens, model_dim], mask [total_tokens, proj_size]).
         Batched path: returns (hidden [B, S, model_dim], mask [B, S, proj_size]).
         """
+        embedded = self.embed(input_ids) if self.embed is not None else self.input_proj(input_ids)
         if input_offsets is not None:
             flat_ids = input_ids
-            hidden = self._forward_jagged(self.embed(flat_ids), input_offsets, min_seqlen, max_seqlen)
+            hidden = self._forward_jagged(embedded, input_offsets, min_seqlen, max_seqlen, position_ids)
             hidden = self.final_norm(hidden)
+            if self.embed is None:
+                return self.project_cross_kv(hidden, dummy_indices)
             if self.sparse_logits:
                 return (hidden, self.logits_candidate_ids[flat_ids],
                         self.logits_candidate_mask[flat_ids])
             return hidden, self.logits_mask[flat_ids]
 
         else:
-            hidden = self.embed(input_ids)
+            hidden = embedded
 
             for layer in self.layers:
                 if isinstance(layer, ConvNeXtV2Block1d):
@@ -511,7 +564,22 @@ class PhonoP2CPostModel(PreTrainedModel):
                 hidden = hidden + residual
 
             hidden = self.final_norm(hidden)
+            if self.embed is None:
+                return self.project_cross_kv(hidden, dummy_indices)
             if self.sparse_logits:
                 return (hidden, self.logits_candidate_ids[input_ids],
                         self.logits_candidate_mask[input_ids])
             return hidden, self.logits_mask[input_ids]
+
+
+    def project_cross_kv(self, hidden, dummy_indices=None):
+        heads = self.config.cross_kv_heads
+        shape = (heads, self.config.cross_kv_dim // heads)
+        result = []
+        for projector in self.cross_kv_proj:
+            projected = projector(hidden)
+            if dummy_indices is not None:
+                projected = projected.index_fill(0, dummy_indices, 0)
+            k, v = projected.chunk(2, dim=-1)
+            result.append((k.unflatten(-1, shape).contiguous(), v.unflatten(-1, shape).contiguous()))
+        return tuple(result)

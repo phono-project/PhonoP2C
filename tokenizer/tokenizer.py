@@ -143,6 +143,11 @@ class P2CTokenizer:
         self._context_base_size = len(self._context_vocab)
         self._context_size = self._context_base_size
 
+        self._retrieval_initial_ids = {
+            token: tuple(i for i, py in enumerate(self._pinyin_list)
+                         if py.startswith(token) and not self.is_pinyin_initial(py))
+            for token in set("bpmfdtnlgkhjqxrzcsyw") | {"zh", "ch", "sh"}
+        }
         self._special_tokens_list = special_tokens_def or []
         self._num_special = len(self._special_tokens_list)
         self.spec_tokens = SimpleNamespace()
@@ -321,6 +326,25 @@ class P2CTokenizer:
                 )
                 ids.append(best_idx)
         return ids
+
+    @property
+    def pinyin_tokens(self):
+        return tuple(self._pinyin_list)
+
+    @staticmethod
+    def is_pinyin_initial(syllable):
+        initial, final = get_initial_and_final(syllable)
+        return bool(initial) and not final
+
+    def encode_pinyin_exact(self, syllables):
+        ids = [self._pinyin_vocab.get(syllable) for syllable in syllables]
+        return None if any(index is None for index in ids) else ids
+
+    def retrieval_pinyin_ids(self, syllable):
+        if self.is_pinyin_initial(syllable):
+            return self._retrieval_initial_ids.get(syllable, ())
+        index = self._pinyin_vocab.get(syllable)
+        return () if index is None else (index,)
 
     def check_pinyin(self, pinyin_list: list[str]) -> bool:
         """Check whether all pinyin syllables are in-vocabulary."""

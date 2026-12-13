@@ -301,7 +301,8 @@ class MHCALayer(nn.Module):
     positions (``prefix_len + 1 + local``).
     """
 
-    def __init__(self, model_dim: int, mhca_attn_dim: int, num_heads: int, rope_theta: float):
+    def __init__(self, model_dim: int, mhca_attn_dim: int, num_heads: int, rope_theta: float,
+                 project_encoder: bool = True):
         super().__init__()
         assert mhca_attn_dim % num_heads == 0
         self.model_dim = model_dim
@@ -311,7 +312,7 @@ class MHCALayer(nn.Module):
 
         self.q_proj = nn.Linear(model_dim, mhca_attn_dim, bias=False)
         # Cross KV projector: encoder hidden -> K, V (intermediate dim = mhca_attn_dim)
-        self.kv_proj = nn.Linear(model_dim, mhca_attn_dim * 2, bias=False)
+        self.kv_proj = nn.Linear(model_dim, mhca_attn_dim * 2, bias=False) if project_encoder else None
         self.out_proj = nn.Linear(mhca_attn_dim, model_dim, bias=False)
         self.rotary = RotaryEmbedding(self.head_dim, theta=rope_theta)
 
@@ -335,7 +336,7 @@ class MHCALayer(nn.Module):
                 q_position_ids=None, kv_position_ids=None,
                 min_seqlen_q=None, max_seqlen_q=None,
                 min_seqlen_kv=None, max_seqlen_kv=None,
-                q_pos_start=0, kv_pos_offset=0):
+                q_pos_start=0, kv_pos_offset=0, kv_mask=None):
         """Cross-attention forward.
 
         Args:
@@ -361,10 +362,7 @@ class MHCALayer(nn.Module):
             q = apply_rotary_pos_emb(q.unsqueeze(0), cos_q, sin_q)
             q = q.squeeze(0)
 
-            total_kv = enc_hidden.shape[0]
-            k, v = self.kv_proj(enc_hidden).chunk(2, dim=-1)
-            k = k.view(total_kv, self.num_heads, self.head_dim).contiguous()
-            v = v.view(total_kv, self.num_heads, self.head_dim).contiguous()
+            k, v = self.project_kv(enc_hidden) if cross_kv is None else cross_kv
 
             cos_kv, sin_kv = self.rotary(kv_position_ids)
             k = apply_rotary_pos_emb(k.unsqueeze(0), cos_kv, sin_kv)
@@ -399,7 +397,6 @@ class MHCALayer(nn.Module):
 
         else:   # (Batched path)
             B, S_q = hidden.shape[:2]
-            T = cross_kv.shape[2] if cross_kv is not None else enc_hidden.shape[1]
 
             q = self.q_proj(hidden)
             q = q.view(B, S_q, self.num_heads, self.head_dim)
@@ -413,21 +410,27 @@ class MHCALayer(nn.Module):
             else:
                 k, v = cross_kv[0], cross_kv[1]
 
-            kv_pos_ids = torch.arange(T, device=hidden.device, dtype=torch.long) + kv_pos_offset
-            cos_kv, sin_kv = self.rotary(kv_pos_ids)
-            k = apply_rotary_pos_emb(k, cos_kv, sin_kv)
+            if kv_position_ids is None:
+                positions = torch.arange(k.size(1), device=hidden.device) + kv_pos_offset
+                cos_kv, sin_kv = self.rotary(positions)
+                k = apply_rotary_pos_emb(k, cos_kv, sin_kv)
+            else:
+                cos_kv, sin_kv = self.rotary(kv_position_ids.flatten())
+                k = apply_rotary_pos_emb_bs(
+                    k, cos_kv.view(B, -1, self.head_dim), sin_kv.view(B, -1, self.head_dim)
+                )
 
             q = q.transpose(1, 2)
             k = k.transpose(1, 2)
             v = v.transpose(1, 2)
 
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+            mask = None if kv_mask is None else kv_mask[:, None, None, :]
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=False, attn_mask=mask)
             out = out.transpose(1, 2).reshape(B, S_q, self.mhca_attn_dim)
             return self.out_proj(out)
 
     def project_kv(self, enc_hidden):
         """Project encoder hidden states to pre-RoPE cross K/V."""
-        batch, length = enc_hidden.shape[:2]
         k, v = self.kv_proj(enc_hidden).chunk(2, dim=-1)
-        shape = (batch, length, self.num_heads, self.head_dim)
-        return k.view(shape).contiguous(), v.view(shape).contiguous()
+        shape = (self.num_heads, self.head_dim)
+        return k.unflatten(-1, shape).contiguous(), v.unflatten(-1, shape).contiguous()

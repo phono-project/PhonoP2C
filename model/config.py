@@ -40,7 +40,7 @@ def _resolve_layers(layers, mhsa_layers, default_count, ffn_common_dim, block_ty
             raise ValueError(f"layers[{idx}].type {kind!r} is unsupported")
         allowed = {"type", "ffn_dim"}
         if kind == "decoder":
-            allowed.update(("self_kv", "pinyin_mhca", "ffn"))
+            allowed.update(("self_kv", "pinyin_mhca", "term_mhca", "ffn"))
         if conv:
             allowed.update(("kernel_size", "kernel_sizes"))
         if layer.keys() - allowed:
@@ -50,8 +50,8 @@ def _resolve_layers(layers, mhsa_layers, default_count, ffn_common_dim, block_ty
             raise ValueError(f"layers[{idx}].ffn_dim must be a positive integer")
         block = {"type": kind, "ffn_dim": ffn_dim}
         if kind == "decoder":
-            for key in ("self_kv", "pinyin_mhca", "ffn"):
-                value = layer.get(key, True)
+            for key in ("self_kv", "pinyin_mhca", "term_mhca", "ffn"):
+                value = layer.get(key, key != "term_mhca")
                 if type(value) is not bool:
                     raise ValueError(f"layers[{idx}].{key} must be a boolean")
                 block[key] = value
@@ -86,6 +86,10 @@ class PreModelConfig(PretrainedConfig):
         mhca_heads: int = 4,
         mhca_attn_dim: int = 256,
         layers: list[dict] | None = None,
+        split_embeddings: bool = False,
+        term_mhca_heads: int = 4,
+        term_mhca_attn_dim: int = 256,
+        zero_init_term_output: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -106,6 +110,16 @@ class PreModelConfig(PretrainedConfig):
         # Cross-attention over the post (encoder) hidden states.
         self.mhca_heads = mhca_heads
         self.mhca_attn_dim = mhca_attn_dim
+        self.split_embeddings = split_embeddings
+        self.zero_init_term_output = zero_init_term_output
+        self.term_mhca_heads = term_mhca_heads
+        self.term_mhca_attn_dim = term_mhca_attn_dim
+        if self.term_kv_layers and not split_embeddings:
+            raise ValueError("term_mhca requires a terms_model")
+
+    @property
+    def term_kv_layers(self):
+        return tuple(index for index, layer in enumerate(self.layers) if layer["term_mhca"])
 
 
     @property
@@ -137,11 +151,21 @@ class PostModelConfig(PretrainedConfig):
         vocab_size: int = 500,
         proj_size: int = 10000,
         layers: list[dict] | None = None,
+        input_dim: int | None = None,
+        cross_kv_slots: int = 0,
+        cross_kv_heads: int = 4,
+        cross_kv_dim: int = 256,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.model_dim = model_dim
         self.attn_dim = attn_dim
+        self.input_dim = input_dim
+        self.cross_kv_slots = cross_kv_slots
+        self.cross_kv_heads = cross_kv_heads
+        self.cross_kv_dim = cross_kv_dim
+        if cross_kv_slots and (cross_kv_heads <= 0 or cross_kv_dim <= 0 or cross_kv_dim % cross_kv_heads):
+            raise ValueError("cross KV width must be divisible by the number of heads")
         self.rope_theta = rope_theta
         self.max_seqlen = max_seqlen
         self.layers = _resolve_layers(layers, mhsa_layers, 12, ffn_common_dim, "mhsa")
@@ -183,7 +207,7 @@ def build_configs_from_dict(d: dict, vocab_sizes: dict) -> tuple[PreModelConfig,
     pre_d = d.get("pre_model", {})
     post_d = d.get("post_model", {})
     self_keys = {"attn_dim", "mhsa_heads"}
-    pre_attn = _attention_settings(pre_d, self_keys | {"mhca_heads", "mhca_attn_dim"}, "pre_model")
+    pre_attn = _attention_settings(pre_d, self_keys | {"mhca_heads", "mhca_attn_dim", "term_mhca_heads", "term_mhca_attn_dim"}, "pre_model")
     post_attn = _attention_settings(post_d, self_keys, "post_model")
 
     pre_cfg = PreModelConfig(
@@ -199,6 +223,10 @@ def build_configs_from_dict(d: dict, vocab_sizes: dict) -> tuple[PreModelConfig,
         proj_size=vocab_sizes["chinese"],
         mhca_heads=pre_attn.get("mhca_heads", post_attn.get("mhsa_heads", 4)),
         mhca_attn_dim=pre_attn.get("mhca_attn_dim", common.get("model_dim", 768)),
+        split_embeddings=d.get("terms_model") is not None,
+        zero_init_term_output=pre_d.get("zero_init_term_output", False),
+        term_mhca_heads=pre_attn.get("term_mhca_heads", 4),
+        term_mhca_attn_dim=pre_attn.get("term_mhca_attn_dim", 256),
     )
     post_cfg = PostModelConfig(
         model_dim=common.get("model_dim", 768),
@@ -215,5 +243,31 @@ def build_configs_from_dict(d: dict, vocab_sizes: dict) -> tuple[PreModelConfig,
         ffn_expert_dim=post_d.get("ffn_expert_dim", 0),
         vocab_size=vocab_sizes["pinyin"],
         proj_size=vocab_sizes["chinese"],
+        input_dim=pre_cfg.model_dim if pre_cfg.split_embeddings else None,
+        cross_kv_slots=len(pre_cfg.cross_kv_layers) if pre_cfg.split_embeddings else 0,
+        cross_kv_heads=pre_cfg.mhca_heads,
+        cross_kv_dim=pre_cfg.mhca_attn_dim,
     )
     return pre_cfg, post_cfg
+
+
+def build_terms_config(model_config, pre_cfg):
+    if not pre_cfg.term_kv_layers:
+        return None
+    spec = model_config["terms_model"]
+    attn = _attention_settings(spec, {"attn_dim", "mhsa_heads"}, "terms_model")
+    return PostModelConfig(
+        model_dim=spec.get("model_dim", pre_cfg.model_dim),
+        input_dim=2 * pre_cfg.model_dim,
+        attn_dim=attn.get("attn_dim", 256),
+        mhsa_heads=attn.get("mhsa_heads", 4),
+        rope_theta=pre_cfg.rope_theta,
+        max_seqlen=spec.get("max_seqlen", 32),
+        layers=spec["layers"],
+        ffn_common_dim=spec.get("ffn_common_dim", 1536),
+        vocab_size=1,
+        proj_size=1,
+        cross_kv_slots=len(pre_cfg.term_kv_layers),
+        cross_kv_heads=pre_cfg.term_mhca_heads,
+        cross_kv_dim=pre_cfg.term_mhca_attn_dim,
+    )
