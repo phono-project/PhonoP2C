@@ -1,0 +1,9 @@
+train:
+  log_with_wandb: true
+  project_name: PhonoP2C
+  run_name: V2.1-Small-Beta-00-TermRetrieval
+  notes: SelfKV3 with dictionary retrieval and one term cross-attention layer.
+  checkpoint_dir: ./checkpoints/v2_1-small-beta00-term-retrieval
+  histogram_interval: 10000
+  val_interval: 5000
+  save_interval: 1
