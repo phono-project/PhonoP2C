@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - override /hydra/job_logging: disabled
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+task:
+  task_type: dict_prune
+  stats_dir: datasets/dict_v1_stats
+  output_dir: datasets/dict_v1_pruned
+  pruning:
+    min_retrieved_count: 100
+    min_match_rate: 0.001

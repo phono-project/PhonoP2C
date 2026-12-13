@@ -1,0 +1,18 @@
+# @package _global_
+defaults:
+  - override /hydra/job_logging: disabled
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+task:
+  task_type: dict_statistics
+  output_dir: datasets/dict_v1_stats
+  sampling:
+    num_samples: 10000000
+    seed: 114514
+    epoch: 0
+  processing:
+    num_workers: 12

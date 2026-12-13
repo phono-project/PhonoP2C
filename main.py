@@ -7,6 +7,16 @@ from omegaconf import DictConfig
 @hydra.main(version_base=None, config_path="config", config_name="config")
 def main(cfg: DictConfig) -> None:
     task_name = cfg.task.get("task_type", "train")
+    if task_name == "dict_prune":
+        from datasets_pipeline.dict_prune import run_dict_prune
+
+        run_dict_prune(cfg.task)
+        return
+    if task_name == "dict_statistics":
+        from datasets_pipeline.dict_statistics import run_dict_statistics
+
+        run_dict_statistics(cfg)
+        return
     if task_name == "dict_preprocess":
         from dataset_pipeline.dict_preprocess import run_dict_preprocess
 

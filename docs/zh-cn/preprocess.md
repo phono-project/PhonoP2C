@@ -332,3 +332,34 @@
 - 功能：MDS 训练集的流式封装，逐条应用在线训练变换。
 - 用法：训练器用 `local`、`tokenizer`、`aug_cfg`、`online_policy` 及流式 参数（shuffle、cache_limit 等）构造。
 - 行为：`__getitem__` 把一条原始 MDS 样本包装成单元素批次，以 `epoch=self.next_epoch - 1` 调用 `transform_pinyin_predict_train` （即黄金序列种子从 epoch 0 开始），返回各结果列表的第一个元素。
+
+## 术语召回离线统计
+
+在 PhonoP2C 根目录运行下列命令。此任务需要支持 fork 的系统和本地已解压的 MDS 训练分片。它不加载模型，也不读取验证集。
+
+```sh
+pixi run --as-is python main.py task=dict_statistics dataset=pretrain_v2
+```
+
+默认从训练集全局无放回抽样 1000 万条，种子为 114514。样本按分片内行号处理，每个分片用种子加分片序号初始化训练增强的随机数流。改变 worker 数量不会改变采样或增强结果。切分采用第 0 轮的训练策略。可用 `task.sampling.num_samples`、`task.sampling.epoch`、`task.processing.num_workers` 调整。重跑时请通过 `task.output_dir` 选择新的空目录。
+
+默认输出在 `datasets/dict_v1_stats`。每个进程在内存中维护独立计数表，再写出临时文件合并。当前词典每个 worker 计数表约 413 MiB，另需词典、分片、临时文件及合并开销。
+
+- `metadata.json` 记录解析后的参数、输入文件哈希、样本总量和计数合计。
+- `stats.parquet` 每行对应一个可编码词条。`term_id` 与训练词典顺序一致，跳过无法编码的 CSV 行。跨词典版本请按 `word` 和 `pinyin` 对齐。
+- `corpus_count` 统计整条原始样本内连续文字子串出现次数，包含重叠，不区分读音。同一文字的不同读音共享该值。
+- `retrieved_count`、`matched_count`、`token_cost` 统计通过匹配规则、尚未截断的候选次数、正确次数和未提交部分的字数总和。无论召回位置是否重复，都按候选出现次数计数。正确要求未提交文字与对应目标片段完全相同。
+- `selected_count`、`selected_matched_count`、`selected_token_cost` 只统计训练截断后入选的候选。dummy 占用序列上限中的一个位置，不计入任何词条。
+- 以上六列另有 `full_`、`abbreviated_`、`boundary_full_`、`boundary_abbreviated_` 四组互斥分项。按词的实际覆盖范围判断是否含简拼、是否跨文字边界。
+
+仅凭零匹配无法判断模型是否掌握一个词。评估剪枝时应在独立样本上重新执行候选截断，允许原先排在上限之外的词递补。
+
+### 生成静态裁剪词典
+
+```sh
+pixi run --as-is python main.py task=dict_prune
+```
+
+任务读取 `task.stats_dir` 中的 `stats.parquet`，默认过滤截断前召回至少 100 次且正确匹配率严格低于 0.1% 的词条。阈值由 `task.pruning.min_retrieved_count` 和 `task.pruning.min_match_rate` 配置。未召回和曝光不足的词条保留，规则对所有匹配模式合并计算。
+
+默认输出目录为 `datasets/dict_v1_pruned`，需为空或尚未创建。训练时指定 `dataset.dict_dir=./datasets/dict_v1_pruned`。保留词条按原顺序写入 `dict.csv`，加载时重新连续编号。`removed.parquet` 保存被过滤词条的原始 ID 和统计量，`metadata.json` 记录阈值、条目数量和文件哈希。
