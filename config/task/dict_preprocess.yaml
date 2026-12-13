@@ -1,0 +1,19 @@
+# @package _global_
+defaults:
+  - override /hydra/job_logging: disabled
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+task:
+  task_type: dict_preprocess
+  input_dir: datasets/dict_base
+  sources:
+    - thuocl/THUOCL_*.txt
+    - rime-ice/base.dict.yaml
+    - rime-ice/ext.dict.yaml
+    - fcitx5-pinyin-zhwiki/zhwiki-20261018.dict.yaml
+  output_file: datasets/dict_v1/dict.csv
+  max_word_length: 8

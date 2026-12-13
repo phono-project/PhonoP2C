@@ -6,6 +6,13 @@ from omegaconf import DictConfig
 
 @hydra.main(version_base=None, config_path="config", config_name="config")
 def main(cfg: DictConfig) -> None:
+    task_name = cfg.task.get("task_type", "train")
+    if task_name == "dict_preprocess":
+        from dataset_pipeline.dict_preprocess import run_dict_preprocess
+
+        run_dict_preprocess(cfg.task)
+        return
+
     os.environ["WANDB_CONSOLE"] = "off"
     if cfg.system.expandable_segments_enabled:
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
@@ -14,7 +21,6 @@ def main(cfg: DictConfig) -> None:
     import logging
     from utils.distributed import destroy_distributed, initialize_distributed
 
-    task_name = cfg.task.get("task_type", "train")
     distributed = initialize_distributed(cfg.system) if task_name == "train" else None
     if distributed is not None:
         cfg.system.device = str(distributed.device)
