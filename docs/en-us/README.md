@@ -8,13 +8,13 @@ PhonoP2C generates Chinese characters from preceding Chinese text and pinyin syl
 
 | Task | Guide | Contents |
 | --- | --- | --- |
-| Prepare training data | [Data preprocessing](preprocess.md) | Corpus sampling, normalization, pinyin annotation, MDS / Arrow datasets, and the training data layer |
+| Prepare training data | [Data preprocessing](preprocess.md) | Corpus sampling, normalization, pinyin annotation, Arrow IPC datasets, and the training data layer |
 | Train and understand the model | [Models and training](train.md) | Encoder and decoder, training configuration, losses, evaluation, and checkpoints |
 | Try and deploy models | [Export and inference](export.md) | PyTorch demos, ExecuTorch export, quantization, and v2.2 package building |
 
 ## From corpus to deployment
 
-1. Prepare corpora according to the [dataset configuration](../../config/dataset/pretrain_v2.yaml). Configure and run `tools/subset.py` first if sampling is needed.
+1. Prepare corpora according to the [dataset configuration](../../config/preprocess/pretrain_v3.yaml).
 2. From the repository root, run `pixi run python main.py task=preprocess` to produce training and validation data.
 3. Adjust training and device settings, then run `pixi run python main.py task=train` to produce a checkpoint containing `pre_model/` and `post_model/`.
 4. Try the checkpoint with `pixi run python demo.py --checkpoint <checkpoint-dir> --text "今天" --pinyin tian qi hen hao`.

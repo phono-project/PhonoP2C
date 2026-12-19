@@ -9,7 +9,7 @@ hydra:
 
 task:
   task_type: dict_statistics
-  output_dir: datasets/dict_v1_stats
+  output_dir: ${dataset.dataset_dir}/dict_stats
   sampling:
     num_samples: 10000000
     seed: 114514

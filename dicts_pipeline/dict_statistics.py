@@ -14,11 +14,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from omegaconf import OmegaConf
-from streaming.base.format.mds.reader import MDSReader
+from datasets_pipeline.storage import Shards, seed
+from datasets_pipeline.loader import decode
 
 from tokenizer import P2CTokenizer
-from datasets_pipeline.dataset import _select_suffix
-from datasets_pipeline.pinyin import augment_pinyin_sequence, sample_pinyin_list
+from datasets_pipeline.dataset import training_input
 from .term_retrieval import TermDictionary, encoded_terms
 
 MODES = ("full", "abbreviated", "boundary_full", "boundary_abbreviated")
@@ -43,17 +43,15 @@ def scan(rows, cfg, epoch, index, lengths, lookup, counts, corpus):
     aug = cfg["augmentation"]
     summary = Counter()
     for row in rows:
-        parts, labels = row["text_list"], row["labels"]
+        parts = row["text_list"]
         text = "".join(parts)
         for width in index.groups:
             for i in range(len(text) - width + 1):
                 term = lookup.get(text[i:i + width])
                 if term is not None:
                     corpus[term] += 1
-        prefix, target, sounds = _select_suffix(
-            parts, json.loads(row["pinyin_list"]), labels, cfg["online_policy"], epoch)
-        sounds = sample_pinyin_list(sounds, target, tok, aug["heteronym_confusion"])
-        sounds = augment_pinyin_sequence(sounds, aug)
+        rng = random.Random(seed(cfg["shuffle"]["seed"], epoch, row["id"])) if "id" in row else random
+        prefix, target, sounds = training_input(row, tok, cfg["online_policy"], aug, epoch, rng)
         hits = index.recall(prefix, sounds)
         y = tok.encode_context(target)
         if len(y) != len(sounds):
@@ -74,25 +72,18 @@ def scan(rows, cfg, epoch, index, lengths, lookup, counts, corpus):
     return summary
 
 
-def read_rows(root, shard, ids):
-    reader = MDSReader.from_json(root, "", shard)
-    reader.validate(False)
-    # Read a raw local shard once, in order, without changing the streaming cache.
-    with open(Path(root) / reader.raw_data.basename, "rb") as file:
-        offsets = np.fromfile(file, dtype=np.uint32, count=reader.samples + 1, offset=4)
-        for i in ids:
-            file.seek(int(offsets[i]))
-            yield reader.decode_sample(file.read(int(offsets[i+1] - offsets[i])))
-
-
 def worker(path, jobs, cfg, sampling):
     index, lengths, lookup = _shared
     data = np.zeros((index.size, len(MODES) * len(FIELDS) + 1), dtype=np.int64)
     counts = data[:, :-1].reshape(-1, len(MODES), len(FIELDS))
     totals = Counter()
+    source = Shards(Path(cfg["dataset_dir"]) / "train")
+    tok = index.tokenizer
+    syllables = tok.pinyin_tokens
     for number, shard, ids in jobs:
-        random.seed(sampling["seed"] + number)
-        rows = read_rows(cfg["train_dir_mds"], shard, ids)
+        offset = source.ends[number] - shard["samples"]
+        rows = (dict(decode(row, tok, syllables), id=row["id"])
+                for row in (source[offset+int(i)] for i in ids))
         totals.update(scan(rows, cfg, sampling["epoch"], index, lengths, lookup, counts, data[:, -1]))
         print(f"shard={number} samples={len(ids)}", flush=True)
     np.save(path, data)
@@ -137,13 +128,16 @@ def run_dict_statistics(cfg):
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise FileExistsError(f"Statistics directory must be empty: {out}")
-    index_path = Path(dataset["train_dir_mds"]) / "index.json"
+    index_path = Path(dataset["dataset_dir"]) / "train/index.json"
     shards = json.loads(index_path.read_text())["shards"]
+    dataset["online_policy"]["max_target_len"] = shards[0]["max_target_len"]
     jobs = partitions(shards, sampling, task["processing"]["num_workers"])
     if not jobs:
         raise ValueError("No samples selected")
     tok = P2CTokenizer.from_config(dataset["vocabs_config"])
-    directory = dataset["dict_dir"]
+    tok.load_character_pinyin_frequency(index_path.parent.parent/"frequency.json")
+    directory = cfg.preprocess.reference_dict
+    dataset["dict_dir"] = directory
     params = dict(dataset["term_retrieval"], max_terms=sys.maxsize, max_sequence_length=sys.maxsize)
     index = TermDictionary(directory, tok, **params)
     words, readings, lookup = [], [], {}

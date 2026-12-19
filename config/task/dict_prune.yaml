@@ -9,8 +9,8 @@ hydra:
 
 task:
   task_type: dict_prune
-  stats_dir: datasets/dict_v1_stats
-  output_dir: datasets/dict_v1_pruned
+  stats_dir: ${dataset.dataset_dir}/dict_stats
+  output_dir: ${dataset.dict_dir}
   pruning:
     min_retrieved_count: 100
     min_match_rate: 0.001

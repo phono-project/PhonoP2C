@@ -25,7 +25,6 @@ zhconv-rs = "*"
 
 transformers = "*"
 datasets = "*"
-mosaicml-streaming = "*"
 pyarrow = "*"
 numpy = "*"
 tqdm = "*"

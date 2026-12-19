@@ -10,8 +10,9 @@ individually.
 """
 
 import os
+import json
 import logging
-from collections import Counter
+from collections import Counter, deque
 
 import torch
 import torch.distributed as dist
@@ -20,7 +21,8 @@ from transformers import get_wsd_schedule
 from safetensors.torch import load_file, save_file
 import numpy as np
 import wandb
-from streaming import StreamingDataLoader
+from pathlib import Path
+from metrics import retrieval
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 from torch.nn.parallel import DistributedDataParallel
@@ -33,13 +35,8 @@ from rich.progress import (
     TaskProgressColumn,
 )
 
-from datasets_pipeline import (
-    make_collate_fn,
-    create_dataset,
-    transform_pinyin_predict_val,
-    P2CStreamingDataset,
-)
-from datasets_pipeline.dataset import collate_terms, term_model_inputs
+from datasets_pipeline.loader import Training, Evaluation
+from datasets_pipeline.dataset import collate_terms, make_collate_fn, term_model_inputs
 from dicts_pipeline.term_retrieval import TermDictionary
 from model.config import build_configs_from_dict, build_terms_config
 from model.convnext import ConvNeXtV2Block1d
@@ -51,7 +48,7 @@ from tokenizer import P2CTokenizer
 from torchao.float8 import Float8LinearConfig, convert_to_float8_training
 from utils.float8 import module_filter_fn
 from loss import get_loss_fn
-from metrics import MetricsAccumulator, TopKSentenceAccuracy
+from metrics import MetricsAccumulator
 from utils.distributed import (
     DistributedContext,
     DistributedEvalSampler,
@@ -135,8 +132,8 @@ class Trainer:
         if self.is_main and self.distributed.is_distributed:
             print(
                 f"DDP enabled: world_size={self.distributed.world_size}, "
-                f"device={self.device}, per-rank batch_size={cfg.task.batchsize}, "
-                f"global batch_size={cfg.task.batchsize * self.distributed.world_size}"
+                f"device={self.device}, per-rank batch_size={cfg.task.batchsize // self.distributed.world_size}, "
+                f"global batch_size={cfg.task.batchsize}"
             )
 
         # Logging
@@ -149,10 +146,14 @@ class Trainer:
         # Tokenizer
         self.tokenizer = P2CTokenizer.from_config(cfg.dataset.vocabs_config)
 
+        root = Path(cfg.dataset.dataset_dir)
+        self.tokenizer.load_character_pinyin_frequency(root/"frequency.json")
+
         # Model config
         self.pre_cfg, self.post_cfg = build_model_configs(cfg, self.tokenizer)
         self.terms_model = None
         self.term_dictionary = None
+        self.extended_dictionary = None
         self.term_frequencies = Counter()
         terms_cfg = build_terms_config(OmegaConf.to_container(cfg.model, resolve=True), self.pre_cfg)
         if terms_cfg is not None:
@@ -284,40 +285,36 @@ class Trainer:
                 notes=self.log_cfg.get("notes", ""),
                 config=OmegaConf.to_container(cfg, resolve=True),
             )
-            wandb.watch(self.model, log="all", log_freq=cfg.logging.train.histogram_interval)
 
         # Data pipeline
-        self.online_policy = OmegaConf.to_container(cfg.dataset.online_policy, resolve=True) if cfg.dataset.get("online_policy") else {}
-        self.aug_cfg = OmegaConf.to_container(cfg.dataset.augmentation, resolve=True) if cfg.dataset.get("augmentation") else {}
-
         if self.terms_model is not None:
             self.term_dictionary = TermDictionary(
-                cfg.dataset.dict_dir, self.tokenizer,
+                cfg.dataset.dict_dir,
+                self.tokenizer,
                 **OmegaConf.to_container(cfg.dataset.term_retrieval, resolve=True),
             )
             if self.is_main:
                 print(f"Dictionary: {self.term_dictionary.size:,} encodable entries")
 
-        self.train_ds = P2CStreamingDataset(
-            local=cfg.dataset.train_dir_mds,
-            tokenizer=self.tokenizer,
-            aug_cfg=self.aug_cfg,
-            online_policy=self.online_policy,
-            term_dictionary=self.term_dictionary,
-            shuffle=True,
-            shuffle_algo=cfg.dataset.shuffle.algo,
-            shuffle_block_size=cfg.dataset.shuffle.blocksize,
-            cache_limit=cfg.dataset.shuffle.cache_limit,
-            batch_size=cfg.task.batchsize,
+        dataset = OmegaConf.to_container(cfg.dataset, resolve=True)
+        if self.terms_model is not None and cfg.task.paired_retrieval and dataset.get("extended_dict_dir"):
+            self.extended_dictionary = TermDictionary(
+                dataset["extended_dict_dir"], self.tokenizer, **dataset["term_retrieval"]
+            )
+            if self.is_main:
+                print(f"Generalization only: {self.extended_dictionary.size:,} extended entries")
+        self.train_ds = Training(
+            dataset,
+            self.tokenizer,
+            self.term_dictionary,
+            cfg.task.batchsize,
+            self.distributed.rank,
+            self.distributed.world_size,
         )
-        self.train_loader = StreamingDataLoader(
-            self.train_ds,
-            batch_size=cfg.task.batchsize,
-            num_workers=cfg.system.num_workers,
-            collate_fn=make_collate_fn(),
+        self.train_loader = DataLoader(
+            self.train_ds, batch_size=None, collate_fn=make_collate_fn(), num_workers=cfg.system.num_workers
         )
-
-        self.epoch_steps = len(self.train_loader)
+        self.epoch_steps = len(self.train_ds)
         self.total_steps = self.epoch_steps * cfg.task.epochs
         if cfg.task.get("warmup_steps") is not None:
             warmup_steps = cfg.task.warmup_steps
@@ -327,23 +324,25 @@ class Trainer:
             warmup_steps = 0
 
         # Validation dataset
-        self.val_ds = create_dataset(cfg.dataset.val_dir, keep_in_memory=cfg.system.keep_in_memory)
-        self.val_ds.set_transform(
-            lambda batch: transform_pinyin_predict_val(batch, self.tokenizer, None, self.term_dictionary)
-        )
-        self.val_sampler = DistributedEvalSampler(
-            self.val_ds,
-            rank=self.distributed.rank,
-            world_size=self.distributed.world_size,
-        )
-        self.val_loader = DataLoader(
-            self.val_ds,
-            batch_size=cfg.task.batchsize,
-            sampler=self.val_sampler,
-            pin_memory=True,
-            collate_fn=make_collate_fn(include_term_hits=True),
-            num_workers=cfg.system.num_workers,
-        )
+        self.val_loaders = {}
+        for suite in ("general", "retrieval", "generalization"):
+            path = root / "val" / suite
+            if not path.exists():
+                continue
+            data = Evaluation(path, self.tokenizer, self.term_dictionary)
+            sampler = DistributedEvalSampler(
+                data, rank=self.distributed.rank, world_size=self.distributed.world_size
+            )
+            self.val_loaders[suite] = DataLoader(
+                data,
+                batch_size=self.train_ds.batch,
+                sampler=sampler,
+                pin_memory=True,
+                collate_fn=make_collate_fn(include_term_hits=True),
+                num_workers=cfg.system.num_workers,
+            )
+        if "general" not in self.val_loaders:
+            raise ValueError("Missing V3 General validation split")
 
         # Collect all parameters from both models
         def get_optimizer_params(model, weight_decay):
@@ -427,15 +426,19 @@ class Trainer:
                 else:
                     self.optim = bnb.optim.PagedAdEMAMix32bit(param_groups, lr=cfg.task.max_learning_rate, weight_decay=cfg.task.weight_decay)
 
+        if warmup_steps >= self.total_steps:
+            raise ValueError("warmup_steps must be shorter than the training budget")
+        self.decay_steps = min(cfg.task.decay_steps, self.total_steps-warmup_steps)
         self.schd = get_wsd_schedule(
             self.optim,
             num_warmup_steps=warmup_steps,
-            num_decay_steps=cfg.task.decay_steps,
+            num_decay_steps=self.decay_steps,
             num_training_steps=self.total_steps,
             min_lr_ratio=cfg.task.min_learning_rate / cfg.task.max_learning_rate,
         )
 
-        if load_from:
+        resume = bool(load_from)
+        if resume:
             optimizer_path = os.path.join(load_from, "optim_state", "optimizer.pt")
             if not os.path.isfile(optimizer_path):
                 raise FileNotFoundError(f"Checkpoint {load_from!r} is missing optim_state/optimizer.pt")
@@ -453,10 +456,15 @@ class Trainer:
         # Number of samples decoded per batched beam-search call (controls the
         # KV-cache memory of the decode batch, B * beam_width).
         self.beam_chunk_size = cfg.task.get("beam_chunk_size", 64)
-        # Strided sampling rate for the beam-search metric: decode every
-        # stride-th sample (in dataset order) to cut computation while keeping
-        # an even, unbiased spread across sources/classes.
-        self.beam_stride = max(1, int(cfg.task.get("beam_search_stride", 4)))
+        self.mix_history = deque(maxlen=128)
+        self.step = 0
+        if resume:
+            cursor = Path(load_from) / "optim_state/sampling.json"
+            if cursor.exists():
+                state = json.loads(cursor.read_text())
+                self.step = state["step"]
+                for key in ("offsets", "counts", "observed"):
+                    getattr(self.train_ds,key)[:] = state[key]
 
     def _save_checkpoint(self, save_path: str) -> None:
         if self.is_main:
@@ -475,6 +483,8 @@ class Trainer:
 
             optim_path = os.path.join(save_path, "optim_state")
             os.makedirs(optim_path, exist_ok=True)
+            state = {key:getattr(self.train_ds,key).tolist() for key in ("offsets","counts","observed")}
+            (Path(optim_path)/"sampling.json").write_text(json.dumps(dict(step=self.step,**state)))
             torch.save(self.optim.state_dict(), os.path.join(optim_path, "optimizer.pt"))
             torch.save(self.schd.state_dict(), os.path.join(optim_path, "scheduler.pt"))
 
@@ -522,10 +532,10 @@ class Trainer:
 
         return out, flat_target_ids, suffix_offsets, flat_uncond_target
 
-    def validate(self, model, loader, epoch, global_step, progress):
+    def validate(self, model, loader, epoch, global_step, progress, suite="general"):
         model.eval()
         metrics_acc = MetricsAccumulator(ece_bins=self.cfg.task.ece_bins, ece_top_k=self.cfg.task.ece_top_k)
-        beam_acc = TopKSentenceAccuracy(k=self.beam_width)
+        beam_counts = {}
         val_cond_loss_sum = 0.0
         val_cond_tokens = 0
         val_uncond_loss_sum = 0.0
@@ -534,9 +544,8 @@ class Trainer:
         pre_model = self.pre_model
         post_model = self.post_model
 
-        # Collect only this rank's share of the global strided beam subset.
+        # Beam membership is part of the frozen input, independent of rank.
         beam_samples: list[tuple] = []
-        local_sample_index = 0
 
         val_task = progress.add_task(
             f"[cyan]Validating Epoch {epoch + 1}/{self.cfg.task.epochs}",
@@ -564,50 +573,100 @@ class Trainer:
 
                 # Use the CPU batch so deferred beam search does not retain
                 # every validation target (and its backing storage) in VRAM.
-                # Stride each rank's interleaved partition locally so beam
-                # work stays balanced even when stride and world size overlap.
-                for index, (prefix_t, postfix_t, target_t) in enumerate(zip(
-                    batch["full_prefix_ids_njt"].unbind(),
-                    batch["postfix_ids_njt"].unbind(),
-                    batch["target_ids_njt"].unbind(),
-                )):
-                    if local_sample_index % self.beam_stride == 0:
+                for index, (prefix_t, postfix_t, target_t) in enumerate(
+                    zip(
+                        batch["full_prefix_ids_njt"].unbind(),
+                        batch["postfix_ids_njt"].unbind(),
+                        batch["target_ids_njt"].unbind(),
+                    )
+                ):
+                    meta = batch["meta"][index]
+                    if meta["beam"] or self.cfg.task.full_beam or global_step == self.total_steps:
                         beam_samples.append(
-                            (prefix_t.tolist(), postfix_t.tolist(), target_t.tolist(),
-                             batch["retrieval_terms"][index] if self.terms_model is not None else None)
+                            (
+                                prefix_t.tolist(),
+                                postfix_t.tolist(),
+                                target_t.tolist(),
+                                batch["retrieval_terms"][index] if self.terms_model is not None else None,
+                                meta,
+                            )
                         )
-                    local_sample_index += 1
 
                 progress.update(val_task, advance=1, postfix=f"[red]loss: {out.loss.item():.4f}")
 
         # Group by pinyin length so each beam-search batch is rectangular.
         beam_groups: dict[int, list] = {}
-        for prefix, pinyin, target, hits in beam_samples:
-            beam_groups.setdefault(len(pinyin), []).append((prefix, pinyin, target, hits))
+        for prefix, pinyin, target, hits, meta in beam_samples:
+            beam_groups.setdefault(len(pinyin), []).append((prefix, pinyin, target, hits, meta))
 
         # Standalone progress bar for the beam-search metric.
         beam_dtype = torch.bfloat16 if self.use_amp else None
         beam_task = progress.add_task(
             f"[cyan]S-ACC@{self.beam_width}-beam",
             total=len(beam_samples),
-            postfix=f"[red]{len(beam_samples)} local samples (1/{self.beam_stride})",
+            postfix=f"[red]{len(beam_samples)} local samples",
         )
         for group in beam_groups.values():
             for i in range(0, len(group), self.beam_chunk_size):
-                chunk = group[i:i + self.beam_chunk_size]
+                chunk = group[i : i + self.beam_chunk_size]
                 prefixes = [c[0] for c in chunk]
                 pinyins = [c[1] for c in chunk]
-                targets = torch.tensor([c[2] for c in chunk], device=self.device)
-                with torch.amp.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.use_amp):
-                    term_inputs = (term_model_inputs(collate_terms([c[3] for c in chunk]), self.device)
-                                   if self.terms_model is not None else None)
-                    _, beam_ids = beam_search_batch(
-                        pre_model, post_model, prefixes, pinyins,
-                        beam_width=self.beam_width, device=self.device, dtype=beam_dtype,
-                        retrieval_model=self.train_wrapper if self.pre_cfg.split_embeddings else None,
-                        term_inputs=term_inputs,
+
+                def decode(hits):
+                    term_inputs = (
+                        term_model_inputs(collate_terms(hits), self.device) if hits is not None else None
                     )
-                beam_acc.update_batch(beam_ids, targets)
+                    with torch.amp.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.use_amp):
+                        _, ids = beam_search_batch(
+                            pre_model,
+                            post_model,
+                            prefixes,
+                            pinyins,
+                            beam_width=self.beam_width,
+                            device=self.device,
+                            dtype=beam_dtype,
+                            retrieval_model=self.train_wrapper if self.pre_cfg.split_embeddings else None,
+                            term_inputs=term_inputs,
+                        )
+                    return ids.tolist()
+
+                paired = self.terms_model is not None and self.cfg.task.paired_retrieval
+                candidates = [c[3] for c in chunk] if self.terms_model is not None else None
+                predictions = decode(candidates)
+                baseline = decode([[] for _ in chunk]) if paired else None
+                # Each comparison uses the same frozen inputs. The extension is
+                # evaluated against normal retrieval, normal retrieval against dummy.
+                def record(beams, candidates, dictionary, reference, namespace=""):
+                    for j, (prefix, pinyin, target, _, meta) in enumerate(chunk):
+                        recalled = None
+                        if dictionary is not None:
+                            start, end = meta["start"], meta["end"]
+                            chars = self.tokenizer.encode_context(self.tokenizer.ids_to_text(target))
+                            recalled = any(
+                                h.start == max(0, start)
+                                and h.char_ids == chars[max(0, start):end]
+                                and dictionary.lengths[h.term_id] == end - start
+                                for h in candidates[j]
+                            )
+                        initials = sum(
+                            self.tokenizer.is_pinyin_initial(self.train_ds.syllables[k]) for k in pinyin
+                        )
+                        retrieval.update(
+                            beam_counts, meta, beams[j], target,
+                            reference[j][0] if reference is not None else None,
+                            recalled, len(prefix) - 1, initials, namespace=namespace,
+                        )
+
+                record(predictions, candidates, self.term_dictionary, baseline)
+                if suite == "generalization" and self.extended_dictionary is not None:
+                    extra = [
+                        self.extended_dictionary.recall(
+                            self.tokenizer.ids_to_context_text(prefix[1:]),
+                            [self.train_ds.syllables[k] for k in pinyin],
+                        )
+                        for prefix, pinyin in zip(prefixes, pinyins)
+                    ]
+                    record(decode(extra), extra, self.extended_dictionary, predictions, "extended")
                 progress.update(beam_task, advance=len(chunk))
         progress.remove_task(beam_task)
 
@@ -621,8 +680,6 @@ class Trainer:
                 val_cond_tokens,
                 val_uncond_loss_sum,
                 val_uncond_tokens,
-                beam_acc.correct_sentences,
-                beam_acc.total_sentences,
             ],
             dtype=torch.float64,
             device=self.device,
@@ -633,42 +690,87 @@ class Trainer:
         avg_cond_loss = (totals[0] / totals[1].clamp_min(1)).item()
         avg_uncond_loss = (totals[2] / totals[3].clamp_min(1)).item()
         avg_val_loss = avg_cond_loss + self.unconditional_loss_lambda * avg_uncond_loss
-        topk_s_acc = (totals[4] / totals[5].clamp_min(1)).item()
 
         if self.distributed.is_distributed:
             gathered_states = [None] * self.distributed.world_size if self.is_main else None
             dist.gather_object(
-                metrics_acc.state_dict(),
+                (metrics_acc.state_dict(), beam_counts),
                 object_gather_list=gathered_states,
                 dst=0,
                 group=self.distributed.object_group,
             )
             if self.is_main:
                 metrics_acc.reset()
-                for state in gathered_states:
+                beam_counts = {}
+                for state, counts in gathered_states:
                     metrics_acc.merge_state_dict(state)
+                    for key, values in counts.items():
+                        beam_counts.setdefault(key, Counter()).update(values)
                 m = metrics_acc.compute()
             else:
                 m = {}
         else:
             m = metrics_acc.compute()
 
-        if self.log_cfg.log_with_wandb and self.is_main:
-            log_data = {
-                "val/loss": avg_val_loss,
-                "val/conditional_loss": avg_cond_loss,
-                "val/ACC": m["acc"],
-                "val/Top3-ACC": m["top3_acc"],
-                "val/Top5-ACC": m["top5_acc"],
-                "val/S-ACC": m["s_acc"],
-                f"val/S-ACC@{self.beam_width}-beam": topk_s_acc,
-                "val/ECE": m["ece"],
+        if self.is_main:
+            beam_metrics = retrieval.scores(beam_counts, self.beam_width)
+            m.update(beam_metrics)
+            details = {
+                "loss": avg_val_loss,
+                "conditional_loss": avg_cond_loss,
+                "ACC": m["acc"],
+                "Top3-ACC": m["top3_acc"],
+                "Top5-ACC": m["top5_acc"],
+                "S-ACC": m["s_acc"],
+                "ECE": m["ece"],
+                **beam_metrics,
             }
             if self.unconditional_loss_lambda != 0.0:
-                log_data["val/unconditional_loss"] = avg_uncond_loss
-            wandb.log(log_data, step=global_step)
+                details["unconditional_loss"] = avg_uncond_loss
+            self._write_metrics("validation", global_step, suite=suite, metrics=details)
+            if self.log_cfg.log_with_wandb:
+                summary = retrieval.dashboard(suite, details, self.beam_width)
+                if summary:
+                    wandb.log(summary, step=global_step)
 
         return avg_val_loss, m
+
+    def _write_metrics(self, name, step, **data):
+        with (Path(self.checkpoint_dir) / f"{name}.jsonl").open("a", encoding="utf-8") as f:
+            print(json.dumps({"step": step, **data}, ensure_ascii=False), file=f)
+
+    def _record_mix(self, batch):
+        domain, lengths, initials, ctx = np.asarray(batch["meta"]).T
+        chars = np.bincount(domain, weights=lengths, minlength=len(self.train_ds.groups))
+        stats = np.r_[
+            chars,
+            initials.sum(),
+            (ctx == 0).sum(),
+            batch["term_positions"].numel() if "term_positions" in batch else 0,
+        ].astype(np.int64)
+        if self.distributed.is_distributed:
+            values = torch.as_tensor(stats, device=self.device)
+            dist.all_reduce(values)
+            stats = values.cpu().numpy()
+        self.train_ds.record(stats[:-3])
+        self.mix_history.append(stats)
+        result = {}
+        if self.is_main:
+            for window in (32, 128):
+                if self.step % window or len(self.mix_history) < window:
+                    continue
+                totals = np.sum(list(self.mix_history)[-window:], axis=0)
+                prefix = f"train/mix_{window}/"
+                chars = totals[:-3].sum()
+                for i, (src, _, _, _) in enumerate(self.train_ds.groups):
+                    key = prefix + src
+                    result[key] = result.get(key, 0) + totals[i] / chars
+                result[prefix + "initial_share"] = totals[-3] / chars
+                result[prefix + "empty_share"] = totals[-2] / (window * self.cfg.task.batchsize)
+                result[prefix + "target_chars"] = chars / window
+                result[prefix + "term_tokens"] = totals[-1] / window
+            if result:
+                self._write_metrics("mix", self.step, metrics=result)
 
     def _retrieval_metrics(self, batch, target_tokens, step):
         if self.term_dictionary is None or not self.log_cfg.log_with_wandb:
@@ -701,14 +803,15 @@ class Trainer:
         cfg = self.cfg
 
         progress = _build_progress(cfg, disable=not self.is_main)
-        global_step = 0
+        global_step = self.step
 
         with progress:
             epoch_task = progress.add_task("[yellow]Epochs", total=cfg.task.epochs, postfix="")
-            decay_start_step = max(0, self.total_steps - cfg.task.decay_steps)
+            decay_start_step = max(0, self.total_steps - self.decay_steps)
             before_decay_saved = False
 
-            for epoch in range(cfg.task.epochs):
+            for epoch in range(global_step // self.epoch_steps, cfg.task.epochs):
+                self.train_ds.set_epoch(epoch, global_step % self.epoch_steps)
 
                 batch_task = progress.add_task(
                     f"[green]Training Epoch {epoch + 1}/{self.cfg.task.epochs}",
@@ -776,6 +879,7 @@ class Trainer:
                     self.schd.step()
 
                     global_step += 1
+                    self.step = global_step
                     train_stats = torch.stack([
                         out.conditional_loss.detach().double() * local_token_counts[0],
                         (
@@ -803,6 +907,7 @@ class Trainer:
 
                     progress.update(batch_task, advance=1, postfix=f"[red]loss: {scalar_loss:.4f}")
 
+                    self._record_mix(batch)
                     retrieval_stats = self._retrieval_metrics(batch, global_token_counts[0], global_step)
                     if self.log_cfg.log_with_wandb and self.is_main:
                         log_data = {
@@ -822,9 +927,10 @@ class Trainer:
                         or global_step == self.total_steps
                     )
                     if should_validate:
-                        avg_val_loss, _metrics = self.validate(
-                            model, self.val_loader, epoch, global_step, progress
-                        )
+                        for suite, loader in self.val_loaders.items():
+                            loss, _ = self.validate(model, loader, epoch, global_step, progress, suite)
+                            if suite == "general":
+                                avg_val_loss = loss
 
                         progress.update(
                             epoch_task,
@@ -834,6 +940,7 @@ class Trainer:
                     if global_step >= self.total_steps:
                         break
 
+                self.train_ds.finish_epoch()
                 progress.update(
                     epoch_task,
                     advance=1

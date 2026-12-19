@@ -1,18 +1,18 @@
 """Dataset transform tests: flat pinyin format, span slicing, collate."""
 
-import json
+
 
 
 def _sample(text_list, pinyin_list, labels):
     return {
         "text_list": text_list,
-        "pinyin_list": json.dumps(pinyin_list, ensure_ascii=False),
+        "pinyin_list": pinyin_list,
         "labels": labels,
     }
 
 
 def _run_transform(tokenizer, sample, online_policy=None, aug_cfg=None, epoch=0):
-    from datasets_pipeline.dataset import transform_pinyin_predict_train
+    from datasets_pipeline.dataset import training_input, encode_example
 
     online_policy = online_policy if online_policy is not None else {
         "strategy": "golden-sequence",
@@ -21,9 +21,8 @@ def _run_transform(tokenizer, sample, online_policy=None, aug_cfg=None, epoch=0)
     }
     aug_cfg = aug_cfg or {"drop_vowels": 0.0, "drop_last_vowel": 0.0,
                           "vowels_droprate": [0.0, 1.0], "heteronym_confusion": 0.0}
-    batch = {k: [v] for k, v in sample.items()}
-    out = transform_pinyin_predict_train(batch, tokenizer, aug_cfg, online_policy, epoch=epoch)
-    return {k: v[0] for k, v in out.items()}
+    import random
+    return encode_example(tokenizer, *training_input(sample, tokenizer, online_policy, aug_cfg, epoch, random))
 
 
 def _expected_span(text_list, labels, epoch, count_chinese):
@@ -62,7 +61,7 @@ def test_char_mode_transform(tokenizer):
     assert out["uncond_target_ids"] == tokenizer.encode_chinese_with_ignore(prefix_text) or [-100]
 
     pinyin_of_suffix = [tokenizer._id_to_pinyin[i] for i in out["postfix_ids"]]
-    assert pinyin_of_suffix == json.loads(sample["pinyin_list"])[sel:end]
+    assert pinyin_of_suffix == sample["pinyin_list"][sel:end]
 
 
 def test_word_mode_transform(tokenizer):
@@ -79,7 +78,7 @@ def test_word_mode_transform(tokenizer):
     )
     char_prefix = chinese_segment_char_prefixes(sample["text_list"], sample["labels"])
     pinyin_of_suffix = [tokenizer._id_to_pinyin[i] for i in out["postfix_ids"]]
-    assert pinyin_of_suffix == json.loads(sample["pinyin_list"])[char_prefix[sel]:char_prefix[end]]
+    assert pinyin_of_suffix == sample["pinyin_list"][char_prefix[sel]:char_prefix[end]]
     assert tokenizer.ids_to_text(out["target_ids"]) == suffix_text
 
     bos = tokenizer.spec_tokens.bos_token
@@ -106,7 +105,7 @@ def test_transform_skips_non_chinese_suffix(tokenizer):
         idx = joined.find(suffix)
         assert idx >= 0
         char_offset = sum(1 for ch in joined[:idx] if tokenizer.is_chinese(ch))
-        expected = json.loads(sample["pinyin_list"])[char_offset:char_offset + len(suffix)]
+        expected = sample["pinyin_list"][char_offset:char_offset + len(suffix)]
         assert pinyin_of_suffix == expected
 
 
@@ -130,7 +129,7 @@ def test_heteronym_confusion_uses_frequency(tokenizer):
     assert "chang" in seen and "zhang" in seen
 
 
-def test_collate_and_streaming_dataset_interface(tokenizer):
+def test_collate_jagged(tokenizer):
     from datasets_pipeline.dataset import make_collate_fn
 
     collate = make_collate_fn()
@@ -147,25 +146,6 @@ def test_collate_and_streaming_dataset_interface(tokenizer):
     assert batch["suffix_ids_njt"].offsets().tolist() == [0, 2, 6]
     assert batch["target_ids_njt"].offsets().tolist() == [0, 2, 6]
     assert batch["prefix_lengths"].tolist() == [1, 2]
-
-
-def test_val_transform(tokenizer):
-    from datasets_pipeline.dataset import transform_pinyin_predict_val
-
-    batch = {
-        "prefix": ["今天"],
-        "suffix": ["天气"],
-        "pinyin": [json.dumps(["tian", "qi"], ensure_ascii=False)],
-    }
-    out = transform_pinyin_predict_val(batch, tokenizer, None)
-    bos = tokenizer.spec_tokens.bos_token
-    assert out["full_prefix_ids"][0] == [bos] + tokenizer.encode_context("今天")
-    assert out["prefix_ids"][0] == [bos] + tokenizer.encode_context("今天")[:-1]
-    assert out["suffix_ids"][0] == [tokenizer.encode_context("今天")[-1]] + \
-        tokenizer.encode_context("天气")[:-1]
-    assert out["postfix_ids"][0] == tokenizer.encode_pinyin(["tian", "qi"])
-    assert tokenizer.ids_to_text(out["target_ids"][0]) == "天气"
-    assert out["prefix_lengths"][0] == len("今天")
 
 
 def test_chinese_segment_char_prefixes():
@@ -185,15 +165,15 @@ def test_no_context_hides_prefix_from_model_and_retrieval(tokenizer, monkeypatch
     monkeypatch.setattr(dataset, "_pick_golden_choice", lambda *args: 2)
     sample = _sample(["我", "，", "你", "好"], ["wo", "ni", "hao"], [1, 2, 1, 1])
     dictionary = Mock()
-    out = dataset.transform_pinyin_predict_train(
-        {key: [value] for key, value in sample.items()}, tokenizer,
-        online_policy={"strategy": "golden-sequence", "no_context_prob": 1.0},
-        epoch=0, term_dictionary=dictionary,
-    )
+    import random
+    args = dataset.training_input(sample, tokenizer,
+                                  {"strategy": "golden-sequence", "no_context_prob": 1.0},
+                                  {}, 0, random)
+    out = dataset.encode_example(tokenizer, *args, dictionary)
     bos = tokenizer.spec_tokens.bos_token
-    assert out["full_prefix_ids"] == out["prefix_ids"] == [[bos]]
-    assert out["prefix_lengths"] == [0]
-    assert out["uncond_target_ids"] == [[-100]]
-    assert out["suffix_ids"][0][0] == bos
-    assert tokenizer.ids_to_text(out["target_ids"][0]) == "你好"
+    assert out["full_prefix_ids"] == out["prefix_ids"] == [bos]
+    assert out["prefix_lengths"] == 0
+    assert out["uncond_target_ids"] == [-100]
+    assert out["suffix_ids"][0] == bos
+    assert tokenizer.ids_to_text(out["target_ids"]) == "你好"
     dictionary.recall.assert_called_once_with("", ["ni", "hao"])

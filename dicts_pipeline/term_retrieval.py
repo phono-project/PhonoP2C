@@ -60,12 +60,14 @@ class TermDictionary:
             ids.append(term_count)
             term_count += 1
         self.size = term_count
+        self.lengths = np.empty(term_count, dtype=np.int32)
         if not term_count:
             raise ValueError("dict.csv contains no encodable terms")
         first_letters = np.array(
             [ord(py[0]) if py else 0 for py in tokenizer.pinyin_tokens], dtype=np.int32
         )
         for width, (char_data, py_data, ids) in by_length.items():
+            self.lengths[np.frombuffer(ids, dtype=np.int32)] = width
             chars = np.frombuffer(char_data, dtype=np.int32).reshape(-1, width)
             py = np.frombuffer(py_data, dtype=np.int32).reshape(-1, width)
             signature = self._hash_rows(first_letters[py])

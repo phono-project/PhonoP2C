@@ -1,6 +1,7 @@
 defaults:
   - model: base
-  - dataset: pretrain_v2
+  - dataset: pretrain_v3
+  - preprocess: pretrain_v3
   - system: default
   - task: train
   - logging: train

@@ -7,6 +7,11 @@ from omegaconf import DictConfig
 @hydra.main(version_base=None, config_path="config", config_name="config")
 def main(cfg: DictConfig) -> None:
     task_name = cfg.task.get("task_type", "train")
+    if task_name == "preprocess":
+        from datasets_pipeline.preprocessor import run_preprocess
+
+        run_preprocess(cfg)
+        return
     if task_name == "dict_prune":
         from dicts_pipeline.dict_prune import run_dict_prune
 
@@ -71,13 +76,7 @@ def main(cfg: DictConfig) -> None:
 
     # Dispatch to the appropriate task handler.
     try:
-        if task_name == "preprocess":
-            from omegaconf import OmegaConf
-            from datasets_pipeline.preprocessor import run_preprocess
-
-            dataset_cfg = OmegaConf.to_container(cfg.dataset, resolve=True)
-            run_preprocess(dataset_cfg, generate_val=cfg.task.get("generate_val", True))
-        elif task_name == "export":
+        if task_name == "export":
             from export import run_export
 
             run_export(cfg.task)

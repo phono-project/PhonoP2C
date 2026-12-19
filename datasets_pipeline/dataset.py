@@ -1,33 +1,10 @@
-"""
-PostfixLM dataset pipeline (flat per-character pinyin format).
-
-Stored sample columns
----------------------
-    text_list   : list[str]   — the segments (chars or words for Chinese runs)
-    labels      : list[int]   — per-segment property id
-    pinyin_list : str (JSON)  — FLAT pinyin, one entry per Chinese character,
-                                concatenated over the Chinese segments in
-                                order; non-Chinese segments have no entries.
-
-Example (single-character mode)::
-
-    text_list:  ["今","天","的","阳","光","真","好","呀"]
-    pinyin_list: ["jin","tian","de","tian","qi","zhen","hao","ya"]
-    labels:      [1,1,1,1,1,1,1,1]
-
-In word mode the segmentation is coarser but ``pinyin_list`` stays flat.
-"""
-
+"""Shared sampling, training and static evaluation transforms, NJT packing."""
 import hashlib
-import json
 import math
 import random
 
 import torch
-from datasets import load_from_disk
-from streaming import StreamingDataset
 
-from tokenizer import P2CTokenizer
 
 from datasets_pipeline.constants import CHINESE_LABEL
 from datasets_pipeline.pinyin import augment_pinyin_sequence, sample_pinyin_list
@@ -53,7 +30,7 @@ def _pick_golden_choice(count_chinese: int, text: str, epoch: int) -> int:
     return min(idx, count_chinese - 1) + 1
 
 
-def _select_suffix(text_list, pinyin_list, labels, online_cfg, epoch):
+def _select_suffix(text_list, pinyin_list, labels, online_cfg, epoch, rng=random):
     """Choose (prefix_text, suffix_text, pinyin_slice) for one sample.
 
     prefix = segments[0:sel] unless context is disabled; suffix = segments[sel:end] (consecutive Chinese).
@@ -68,16 +45,26 @@ def _select_suffix(text_list, pinyin_list, labels, online_cfg, epoch):
     if strategy == "golden-sequence":
         k = _pick_golden_choice(count_chinese, "".join(text_list), epoch)
     else:  # "random"
-        k = random.randint(1, count_chinese)
+        k = rng.randint(1, count_chinese)
 
-    if random.random() < no_context_prob:
-        sel, end, _ = select_span(labels, k, "bidirectional")
+    if rng.random() < no_context_prob:
+        direction = "bidirectional"
+        sel, end, _ = select_span(labels, k, direction)
         prefix_text = ""
     else:
-        direction = "forward" if random.random() < forward_prob else "backward"
+        direction = "forward" if rng.random() < forward_prob else "backward"
         sel, end, _ = select_span(labels, k, direction)
         prefix_text = "".join(text_list[:sel])
 
+    limit = online_cfg.get("max_target_len", 32)
+    if end - sel > limit:
+        anchor = [i for i, label in enumerate(labels) if label == CHINESE_LABEL][k-1]
+        if direction == "forward":
+            sel = end - limit
+            prefix_text = "".join(text_list[:sel])
+        else:
+            sel += (anchor - sel) // limit * limit
+            end = min(end, sel + limit)
     suffix_text = "".join(text_list[sel:end])
 
     char_prefix = chinese_segment_char_prefixes(text_list, labels)
@@ -121,110 +108,21 @@ def _build_two_phase(tokenizer, prefix_text, suffix_text):
     return full_prefix, prefix_ids, suffix_ids, uncond_target_ids, len(prefix_text)
 
 
-def transform_pinyin_predict_train(batch, tokenizer: P2CTokenizer, aug_cfg=None,
-                                   online_policy=None, epoch=None, term_dictionary=None):
-    full_prefix_list = []
-    prefix_ids_list = []
-    suffix_ids_list = []
-    uncond_target_list = []
-    postfix_ids_list = []
-    targets_ids_list = []
-    prefix_lengths_list = []
-    retrieval = []
-
-    aug_cfg = aug_cfg or {}
-    online_cfg = online_policy if isinstance(online_policy, dict) else {}
-    heteronym_confusion_p = aug_cfg.get("heteronym_confusion", 0.0)
-
-    for text_list, pinyin_json, labels in zip(
-        batch["text_list"], batch["pinyin_list"], batch["labels"]
-    ):
-        pinyin_list = json.loads(pinyin_json) if isinstance(pinyin_json, str) else pinyin_json
-        labels = list(labels)
-
-        count_chinese = sum(1 for lab in labels if lab == CHINESE_LABEL)
-        if count_chinese < 1:
-            continue
-
-        prefix_text, suffix_text, pinyin_slice = _select_suffix(
-            text_list, pinyin_list, labels, online_cfg, epoch
-        )
-
-        pinyin_segments = sample_pinyin_list(
-            pinyin_slice, suffix_text, tokenizer, heteronym_confusion_p
-        )
-        pinyin_segments = augment_pinyin_sequence(pinyin_segments, aug_cfg)
-
-        full_prefix, prefix_ids, suffix_ids, uncond_target_ids, prefix_len = _build_two_phase(
-            tokenizer, prefix_text, suffix_text
-        )
-        postfix_ids = tokenizer.encode_pinyin(pinyin_segments)
-        target_ids = tokenizer.encode_chinese(suffix_text)
-
-        full_prefix_list.append(full_prefix)
-        prefix_ids_list.append(prefix_ids)
-        suffix_ids_list.append(suffix_ids)
-        uncond_target_list.append(uncond_target_ids)
-        postfix_ids_list.append(postfix_ids)
-        targets_ids_list.append(target_ids)
-        prefix_lengths_list.append(prefix_len)
-        if term_dictionary is not None:
-            retrieval.append(term_dictionary.recall(prefix_text, pinyin_segments))
-
-    return {
-        "full_prefix_ids": full_prefix_list,
-        "prefix_ids": prefix_ids_list,
-        "suffix_ids": suffix_ids_list,
-        "uncond_target_ids": uncond_target_list,
-        "postfix_ids": postfix_ids_list,
-        "target_ids": targets_ids_list,
-        "prefix_lengths": prefix_lengths_list,
-        **({"retrieval_terms": retrieval} if term_dictionary is not None else {}),
-    }
+def training_input(row, tokenizer, policy, aug, epoch, rng):
+    sounds = row["pinyin_list"]
+    x, y, p = _select_suffix(row["text_list"], sounds, row["labels"], policy, epoch, rng)
+    p = sample_pinyin_list(p, y, tokenizer, aug.get("heteronym_confusion", 0), rng)
+    return x, y, augment_pinyin_sequence(p, aug, rng)
 
 
-def transform_pinyin_predict_val(batch, tokenizer: P2CTokenizer, aug_cfg=None, term_dictionary=None):
-    """Validation transform — prefix/suffix/pinyin were materialized offline."""
-    full_prefix_list = []
-    prefix_ids_list = []
-    suffix_ids_list = []
-    uncond_target_list = []
-    postfix_ids_list = []
-    targets_ids_list = []
-    prefix_lengths_list = []
-    retrieval = []
-
-    for prefix_text, suffix_text, pinyin_json in zip(
-        batch["prefix"], batch["suffix"], batch["pinyin"]
-    ):
-        pinyin_flat = json.loads(pinyin_json) if isinstance(pinyin_json, str) else pinyin_json
-
-        full_prefix, prefix_ids, suffix_ids, uncond_target_ids, prefix_len = _build_two_phase(
-            tokenizer, prefix_text, suffix_text
-        )
-        postfix_ids = tokenizer.encode_pinyin(pinyin_flat)
-        target_ids = tokenizer.encode_chinese(suffix_text)
-
-        full_prefix_list.append(full_prefix)
-        prefix_ids_list.append(prefix_ids)
-        suffix_ids_list.append(suffix_ids)
-        uncond_target_list.append(uncond_target_ids)
-        postfix_ids_list.append(postfix_ids)
-        targets_ids_list.append(target_ids)
-        prefix_lengths_list.append(prefix_len)
-        if term_dictionary is not None:
-            retrieval.append(term_dictionary.recall(prefix_text, pinyin_flat))
-
-    return {
-        "full_prefix_ids": full_prefix_list,
-        "prefix_ids": prefix_ids_list,
-        "suffix_ids": suffix_ids_list,
-        "uncond_target_ids": uncond_target_list,
-        "postfix_ids": postfix_ids_list,
-        "target_ids": targets_ids_list,
-        "prefix_lengths": prefix_lengths_list,
-        **({"retrieval_terms": retrieval} if term_dictionary is not None else {}),
-    }
+def encode_example(tokenizer, x, y, sounds, dictionary=None):
+    full, prefix, suffix, uncond, length = _build_two_phase(tokenizer, x, y)
+    item = dict(full_prefix_ids=full, prefix_ids=prefix, suffix_ids=suffix,
+                uncond_target_ids=uncond, prefix_lengths=length,
+                postfix_ids=tokenizer.encode_pinyin(sounds), target_ids=tokenizer.encode_chinese(y))
+    if dictionary is not None:
+        item["retrieval_terms"] = dictionary.recall(x, sounds)
+    return item
 
 
 # Collate functions
@@ -263,6 +161,8 @@ def make_collate_fn(include_term_hits=False):
             "prefix_lengths": prefix_lengths,
         }
 
+        if "meta" in batch[0]:
+            result["meta"] = [item["meta"] for item in batch]
         if "retrieval_terms" in batch[0]:
             hits = [sample["retrieval_terms"] for sample in batch]
             result.update(collate_terms(hits))
@@ -311,28 +211,3 @@ def term_model_inputs(batch, device):
                    for i in range(0, len(words) - 1, block))
     return (*(batch[name].to(device) for name in names), int(samples.min()), int(samples.max()),
             int(words.diff().max()), chunks)
-
-
-def create_dataset(data_path: str, keep_in_memory=False):
-    return load_from_disk(data_path, keep_in_memory=keep_in_memory)
-
-
-class P2CStreamingDataset(StreamingDataset):
-    def __init__(self, local, tokenizer, aug_cfg, online_policy, term_dictionary=None, **kwargs):
-        super().__init__(local=local, **kwargs)
-        self.tokenizer = tokenizer
-        self.aug_cfg = aug_cfg
-        self.online_policy = online_policy
-        self.term_dictionary = term_dictionary
-
-    def __getitem__(self, idx):
-        sample = super().__getitem__(idx)
-        result = transform_pinyin_predict_train(
-            {k: [v] for k, v in sample.items()},
-            self.tokenizer,
-            self.aug_cfg,
-            self.online_policy,
-            term_dictionary=self.term_dictionary,
-            epoch=self.next_epoch - 1,  # start with 1, next_epoch -1 means start with 0
-        )
-        return {k: v[0] for k, v in result.items()}

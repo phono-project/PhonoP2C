@@ -1,0 +1,41 @@
+root: ./datasets/pretrain_base
+sources:
+  LCCC: {pattern: LCCC/*.jsonl}
+  MMC: {pattern: MMC/*.jsonl}
+  zhihu-kol: {pattern: zhihu-kol/*.parquet, columns: [INSTRUCTION, RESPONSE]}
+  IC2: {pattern: IC2/*/chinese/high/*.parquet, columns: [text], documents: 1200000}
+reference_dict: ./datasets/dict_v1
+# jieba noun entries, a reviewed text file (one term per line), or null.
+external_terms: jieba
+seed: 114514
+workers: 8
+shard_bytes: 268435456
+split: {val: 0.015, test: 0.005}
+dedup: {min_length: 64, ngram: 5, bands: 32, rows: 4, threshold: 0.85}
+sampling:
+  truncation_len_min: 16
+  truncation_len_max: 64
+  max_text_len: 72
+  ban_text_len: 96
+  max_non_chinese_seg_len: 16
+  min_chinese_ratio: 0.5
+  max_target_len: 32
+
+validation:
+  weights: {LCCC: 0.20, MMC: 0.20, zhihu-kol: 0.25, IC2: 0.35}
+  industry_power: 0.5
+  general: 200000
+  retrieval: {rare: 12000, common: 6000, boundary: 6000, homophone: 6000, wrong: 6000, empty: 4000}
+  generalization: {in_vocab: 10000, oov: 10000}
+  test_scale: 0.1
+  beam_fraction: 0.1
+  rare_per_100m: 3
+  common_per_100m: 30
+  min_term_length: 4
+  max_reserve_occurrences: 3
+  no_context_prob: 0.2
+  forward_prob: 0.0
+  drop_vowels: 0.2
+  drop_last_vowel: 0.2
+  vowels_droprate: [0.5, 1.0]
+  heteronym_confusion: 0.0

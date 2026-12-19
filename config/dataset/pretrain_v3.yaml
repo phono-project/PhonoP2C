@@ -1,0 +1,27 @@
+dataset_dir: ./datasets/pretrain_v3
+vocabs_config: ./vocabs/config.yaml
+dict_dir: ${dataset.dataset_dir}/dict
+term_retrieval:
+  max_terms: 64
+  max_sequence_length: 256
+  order: length_desc
+  abbreviation_max_word_length: 3
+
+online_policy:
+  strategy: golden-sequence
+  no_context_prob: 0.2
+  forward_prob: 0.0
+
+augmentation:
+  drop_vowels: 0.2
+  drop_last_vowel: 0.2
+  vowels_droprate: [0.5, 1.0]
+  heteronym_confusion: 0.1
+
+shuffle:
+  seed: 114514
+  window_batches: 32
+  max_steps: 20736
+  balanced: true
+  weights: {LCCC: 0.20, MMC: 0.20, zhihu-kol: 0.25, IC2: 0.35}
+  industry_power: 0.5

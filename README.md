@@ -22,9 +22,9 @@ pixi install
 
 ### 1. 准备数据 / Prepare data
 
-按 [数据集配置](config/dataset/pretrain_v2.yaml)设置语料来源和输出目录；默认工作流使用 `datasets/pretrain_base` 下的语料，生成 `datasets/pretrain_v2` 下的 MDS 训练集与 Arrow 验证集。大语料可先用 `tools/subset.py` 抽取子集，使用前需设置该脚本的输入、输出路径。详细步骤见 [中文](docs/zh-cn/preprocess.md) / [English](docs/en-us/preprocess.md)。
+用 [preprocess](config/preprocess/pretrain_v3.yaml) 定义离线构造，用 [dataset](config/dataset/pretrain_v3.yaml) 定义成品位置和在线策略。术语模型还需统计与剪枝。详见[数据准备](docs/zh-cn/preprocess.md)。
 
-Set corpus sources and output paths in the [dataset configuration](config/dataset/pretrain_v2.yaml). The default workflow reads corpora under `datasets/pretrain_base` and produces MDS training data and Arrow validation data under `datasets/pretrain_v2`. For large corpora, optionally configure the input and output paths in `tools/subset.py` and use it to extract a subset. See the [preprocessing guide](docs/en-us/preprocess.md) for details.
+Configure offline construction via preprocess and runtime sampling via dataset. For dictionary statistics and pruning, see the [preprocessing guide](docs/en-us/preprocess.md).
 
 ```sh
 pixi run python main.py task=preprocess

@@ -47,9 +47,8 @@ def test_stats_aggregate_modes_and_count_shared_text(tmp_path):
 
 
 def test_selected_matches_training_transform(tmp_path, tokenizer):
-    import json
     import random
-    from datasets_pipeline.dataset import transform_pinyin_predict_train
+    from datasets_pipeline.dataset import training_input, encode_example
     from dicts_pipeline.dict_statistics import scan
     from dicts_pipeline.term_retrieval import TermDictionary
 
@@ -65,7 +64,7 @@ def test_selected_matches_training_transform(tmp_path, tokenizer):
     uncapped = TermDictionary(tmp_path, tokenizer, **dict(cfg["term_retrieval"],
                                                          max_terms=100, max_sequence_length=256))
     row = dict(text_list=list("中国人中国"), labels=[1]*5,
-               pinyin_list=json.dumps("zhong guo ren zhong guo".split()))
+               pinyin_list="zhong guo ren zhong guo".split())
     data = np.zeros((3, 4, 6), dtype=np.int64)
     corpus = np.zeros(3, dtype=np.int64)
     state = random.getstate()
@@ -73,12 +72,11 @@ def test_selected_matches_training_transform(tmp_path, tokenizer):
         random.seed(15)
         scan([row]*20, cfg, 0, uncapped, [2, 3, 2], {"中国": 0, "中国人": 1, "国人": 2}, data, corpus)
         random.seed(15)
-        transformed = transform_pinyin_predict_train(
-            {k: [v]*20 for k, v in row.items()}, tokenizer, cfg["augmentation"],
-            cfg["online_policy"], 0, normal)
+        transformed = [encode_example(tokenizer, *training_input(row, tokenizer, cfg["online_policy"],
+                       cfg["augmentation"], 0, random), normal) for _ in range(20)]
     finally:
         random.setstate(state)
-    expected = [hit.term_id for hits in transformed["retrieval_terms"] for hit in hits]
+    expected = [hit.term_id for item in transformed for hit in item["retrieval_terms"]]
     assert expected
     np.testing.assert_array_equal(data[:, :, 3].sum(1), np.bincount(expected, minlength=3))
     assert corpus.tolist() == [40, 20, 20]

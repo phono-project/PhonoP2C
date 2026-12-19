@@ -7,7 +7,7 @@ This document describes current source and defaults, not the historical configur
 Run from this project using its own pixi environment:
 
 ```sh
-pixi run python main.py task=train dataset=pretrain_v2
+pixi run python main.py task=train dataset=pretrain_v3
 pixi run python main.py task=train --cfg job --resolve
 pixi run test
 ```
@@ -23,9 +23,9 @@ Configuration files remain authoritative. At this documentation revision:
 | Configuration | Setting |
 | --- | --- |
 | [base.yaml](../../config/model/base.yaml) | Dimension 768; 8-layer causal pre decoder; 4-layer bidirectional pinyin post encoder; self-attention dimension 256 with 4 heads; FFN dimension 2048; Chinese/pinyin length limits 128/32 |
-| [train.yaml](../../config/task/train.yaml) | 7 epochs; batchsize 4096; AdamW; max/min LR 4e-4/4e-5; betas [0.9, 0.95]; weight decay 1e-3; 7500 warmup and 150000 decay steps; gradient clipping 1.0 |
+| [train.yaml](../../config/task/train.yaml) | 7 epochs; global batchsize 4096; AdamW; max/min LR 4e-4/4e-5; betas [0.9, 0.95]; weight decay 1e-3; 7500 warmup and 150000 decay steps; gradient clipping 1.0 |
 | Loss | CE; unconditional loss weight 1.0; focal loss and label smoothing are optional, not current defaults |
-| Free-decoding validation | Beam width 3; chunk size 64; stride 32 in dataset order, not random source-stratified sampling |
+| Free-decoding validation | Beam width 3; chunk size 64; fixed stratified subset, all samples on the final step |
 | [system/default.yaml](../../config/system/default.yaml) | CUDA, bf16, float8 linear-layer training acceleration, 8-bit optimizer and compilation; gradient checkpointing enabled by default but currently disabled with a warning under DDP |
 
 Float8 training acceleration and W8A8 deployment quantization are separate stages. See [export.md](export.md) for export and calibration.
@@ -52,7 +52,15 @@ A zero lambda skips unconditional loss computation and logging, not the history 
 
 [Trainer](../../tasks/train.py) loads the tokenizer, training stream and frozen validation data; constructs pre/post and their loss wrapper; and performs forward/backward passes, clipping and scheduling. Distributed execution handles token-count weighting. The main rank saves pre/post separately with `save_pretrained`.
 
-Validation token ACC, Top-K ACC, S-ACC and ECE use teacher-forced conditional logits. They are not exact whole-candidate accuracy under free decoding. Trainer separately performs beam decoding on a strided subset. Comparisons must specify metric, denominator, sample selection, search width and displayed candidate count.
+Validation token ACC, Top-K ACC, S-ACC and ECE use teacher-forced conditional logits. They are not exact whole-candidate accuracy under free decoding. Trainer separately performs beam decoding on a fixed subset. Comparisons must specify metric, denominator, sample selection, search width and displayed candidate count.
+
+### Reading training metrics
+
+W&B groups losses, learning rate, gradient norm, recalled terms per character and the term frequency histogram under `train`. The `val` group covers general accuracy, conditional loss, sentence accuracy, Beam coverage, retrieval gain and harm. The `retrieval` group tracks term accuracy, term and sentence gains, and harm on the wrong-candidate bucket. The `generalization` group tracks held-out in-vocabulary term gain, rare OOV term accuracy with the default dictionary, and the gain from extending the dictionary.
+
+`Retrieval-Gain` measures the change in Beam top-1 sentence accuracy. `Term-Gain` measures the change in top-1 accuracy on the target span. Both compare normal retrieval with dummy-only memory on identical inputs. `OOV-Extended-Term-Gain` compares the extended dictionary with the default dictionary. Multiply differences by 100 for percentage points. Metrics without samples or a required baseline are omitted.
+
+The checkpoint directory contains `validation.jsonl` with one record per validation step and suite, including all slices, and `mix.jsonl` with training mix and input statistics over 32 and 128 steps.
 
 Attach resolved configuration and seeds, source revision, data/split identity, vocabulary and pronunciation-frequency hashes, and checkpoint hashes to training artifacts. Deployment additionally requires export/calibration settings, tool versions and binary build provenance. Today's YAML cannot substitute for historical records.
 

@@ -78,33 +78,3 @@ def augment_pinyin_sequence(pinyin_list: list[str], aug_cfg: dict,
             result[last_idx] = last_initial[0]
 
     return result
-
-
-def build_val_pinyin(pinyin_flat: list[str], chars: str, tokenizer: Optional[P2CTokenizer],
-                     val_cfg: dict, rng: Optional[random.Random] = None) -> list[str]:
-    """Static val augmentation on a flat per-char reading list."""
-    rng = rng or random
-
-    syllables = sample_pinyin_list(
-        pinyin_flat, chars, tokenizer, val_cfg.get("heteronym_confusion", 0.0), rng
-    )
-
-    drop_vowels = val_cfg.get("drop_vowels", 0.0)
-    drop_last = val_cfg.get("drop_last_vowel", 0.0)
-    vowels_droprate = val_cfg.get("vowels_droprate", [0.0, 1.0])
-
-    if rng.random() < drop_vowels:
-        for idx in range(len(syllables)):
-            initial, final = get_initial_and_final(syllables[idx])
-            if initial and final:
-                drop_threshold = rng.uniform(vowels_droprate[0], vowels_droprate[1])
-                if rng.random() < drop_threshold:
-                    syllables[idx] = initial[0]
-
-    if rng.random() < drop_last and len(syllables) > 0:
-        last_idx = len(syllables) - 1
-        last_initial, last_final = get_initial_and_final(syllables[last_idx])
-        if last_initial and last_final:
-            syllables[last_idx] = last_initial[0]
-
-    return syllables

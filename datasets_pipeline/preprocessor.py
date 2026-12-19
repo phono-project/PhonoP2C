@@ -1,138 +1,49 @@
-"""
-preprocessor.py — segment-based pipeline (flat per-character pinyin format).
+"""Offline corpus construction. Only the training pool contributes statistics."""
 
-Unified preprocessing for the P2C pretraining corpus, driven by the merged
-dataset configuration (see config/dataset/pretrain_v2.yaml).
-
-Stored sample columns
----------------------
-  text_list   : list[str]        — the segments
-  labels      : list[int]        — per-segment property id
-  pinyin_list : str (JSON)       — FLAT pinyin, one entry per Chinese character
-                                   (most probable reading only), concatenated
-                                   over the Chinese segments in order.
-
-Segmentation modes
-------------------
-  * "word": a jieba word is one Chinese segment (the default legacy behavior).
-  * "char": every Chinese character is its own segment; jieba word detection
-    is still used for pronunciation disambiguation (the run is handed to
-    jieba/pypinyin as a whole, then split into characters).
-
-The most probable per-character pronunciations observed while processing are
-counted, normalized into probabilities, and saved to
-``characters_pronounce_frequency.json`` (a part of the tokenizer, referenced
-from ``vocabs/config.yaml``).
-
-Train output: MosaicML StreamingDataset (MDS), written in parallel by
-NUM_PROC workers, then merged via ``streaming.base.util.merge_index``.
-
-Val output: HF ``save_to_disk`` (Arrow), with prefix/suffix/pinyin materialized.
-"""
-
-import argparse
-import glob
+import hashlib
 import json
 import logging
-import os
 import random
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from contextlib import closing, nullcontext
 from multiprocessing import get_context
+from itertools import batched
+from functools import lru_cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-import jieba
-import numpy as np
 import yaml
+import jieba
 import zhconv_rs
-
-import pyarrow.parquet as pq
-from datasets import Dataset, concatenate_datasets
+from omegaconf import OmegaConf
 from pypinyin import pinyin, Style
-from tqdm import tqdm
+from tokenizer import P2CTokenizer
 
-from streaming import MDSWriter
-from streaming.base.util import merge_index
-
-from datasets_pipeline.constants import (
-    CHINESE_LABEL,
-    NON_CHINESE_LABEL,
-    PAUSE_LABEL,
-    PAUSE_PUNCT,
-    _PAUSE_SET,
-)
-from datasets_pipeline.pinyin import build_val_pinyin
-from datasets_pipeline.segments import chinese_segment_char_prefixes, select_span
+from .constants import CHINESE_LABEL, NON_CHINESE_LABEL, PAUSE_LABEL, PAUSE_PUNCT, _PAUSE_SET
+from .corpus import Corpus, records
+from .dataset import _select_suffix
+from .evaluation import EvaluationPool, matches
+from .storage import seed, train_schema, write_shards
+from dicts_pipeline.term_retrieval import TermDictionary, encoded_terms
 
 jieba.setLogLevel(logging.WARNING)
 
-# ── Defaults (overridable through the dataset config) ────────────────────────
-DEFAULT_CONFIG = {
-    "vocabs_config": "./vocabs/config.yaml",
-    "segmentation": {"mode": "char"},
-    "sources": {
-        "jsonl": ["./datasets/pretrain_base/LCCC", "./datasets/pretrain_base/MMC"],
-        "textonly": ["./datasets/pretrain_base/CLUE"],
-        "parquet": [
-            {"path": "./datasets/pretrain_base/zhihu-kol", "columns": ["INSTRUCTION", "RESPONSE"]},
-        ],
-    },
-    "sampling": {
-        "truncation_len_min": 16,
-        "truncation_len_max": 64,
-        "max_text_len": 72,
-        "ban_text_len": 96,
-        "max_non_chinese_seg_len": 16,
-        "min_chinese_ratio": 0.5,
-        "split_ratio": 0.995,
-    },
-    "output": {
-        "train_dir": "./datasets/pretrain_v2/train",
-        "val_dir": "./datasets/pretrain_v2/val",
-        "val_original_dir": "./datasets/pretrain_v2/val_original",
-        "train_original_dir": "./datasets/pretrain_v2/train_original",
-        "num_val_shards": 1,
-        "num_original_shards": 15,
-    },
-    "mds": {
-        "compression": "zstd",
-        "size_limit": 1 << 28,
-    },
-    "val_augmentation": {
-        "drop_vowels": 0.2,
-        "drop_last_vowel": 0.3,
-        "vowels_droprate": [0.5, 1.0],
-        "heteronym_confusion": 0.1,
-        "no_context_prob": 0.2,
-        "forward_ratio": 0.0,
-    },
-    "processing": {
-        "num_proc": 15,
-        "batch_size": 8,
-        "shuffle_seed": 114514,
-    },
-}
 
-_MDS_COLUMNS = {
-    "text_list": "json",
-    "pinyin_list": "str",
-    "labels": "json",
-}
-
-
-# ── helpers ──────────────────────────────────────────────────────────────────
 def _chinese_char_ratio(text: str) -> float:
-    return sum(1 for ch in text if re.match(r'[\u4e00-\u9fff]', ch)) / len(text) if text else 0
+    return sum(1 for ch in text if re.match(r"[\u4e00-\u9fff]", ch)) / len(text) if text else 0
 
 
 def _clean_emoji(text: str) -> str:
-    return re.sub(r'\[[^\]]+\]', '', text)
+    return re.sub(r"\[[^\]]+\]", "", text)
 
 
 def _remove_segmentation_spaces(segmented_text):
-    return re.sub(r'([\u4e00-\u9fff])\s+([\u4e00-\u9fff])', r'\1\2', segmented_text)
+    return re.sub(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])", "", segmented_text)
 
 
+@lru_cache(maxsize=65536)
 def word_to_pinyin_nested(word: str) -> tuple[str, list[list[str]]]:
     """Convert a Chinese *word* into (clean_word, nested_pinyin).
 
@@ -142,8 +53,9 @@ def word_to_pinyin_nested(word: str) -> tuple[str, list[list[str]]]:
     Characters with no obtainable pinyin are dropped from ``clean_word`` so
     the character sequence and pinyin sequence stay aligned.
     """
-    best_matrix = pinyin(word, heteronym=False, strict=False,
-                         errors='ignore', style=Style.NORMAL, v_to_u=False)
+    best_matrix = pinyin(
+        word, heteronym=False, strict=False, errors="ignore", style=Style.NORMAL, v_to_u=False
+    )
     best_flat = [item for sub in best_matrix for item in sub]
 
     clean_chars: list[str] = []
@@ -151,11 +63,12 @@ def word_to_pinyin_nested(word: str) -> tuple[str, list[list[str]]]:
     best_idx = 0
 
     for ch in word:
-        all_matrix = pinyin(ch, heteronym=True, strict=False,
-                            errors='ignore', style=Style.NORMAL, v_to_u=False)
+        all_matrix = pinyin(
+            ch, heteronym=True, strict=False, errors="ignore", style=Style.NORMAL, v_to_u=False
+        )
         sounds = []
         if all_matrix and all_matrix[0]:
-            sounds = [s for s in all_matrix[0] if s != 'ê']
+            sounds = [s for s in all_matrix[0] if s != "ê"]
         if not sounds:
             continue  # drop char with no pinyin (keeps alignment)
 
@@ -192,10 +105,9 @@ def _char_category(ch: str, tokenizer) -> int:
     return NON_CHINESE_LABEL
 
 
-def segment_text(text: str, tokenizer,
-                 max_non_chinese_len: int = 16,
-                 mode: str = "word",
-                 min_chinese_ratio: float = 0.5):
+def segment_text(
+    text: str, tokenizer, max_non_chinese_len: int = 16, mode: str = "word", min_chinese_ratio: float = 0.5
+):
     """Split *text* into (segments, labels, seg_pinyin).
 
     Rules:
@@ -237,7 +149,7 @@ def segment_text(text: str, tokenizer,
 
     for cat, run in runs:
         if cat == PAUSE_LABEL:
-            segs.append(run[0])          # normalize the run to a single symbol
+            segs.append(run[0])  # normalize the run to a single symbol
             labels.append(PAUSE_LABEL)
             seg_pinyin.append(None)
         elif cat == CHINESE_LABEL:
@@ -267,11 +179,8 @@ def segment_text(text: str, tokenizer,
     return segs, labels, seg_pinyin
 
 
-def build_samples(segs, labels, seg_pinyin, sampling_cfg: dict):
-    """Slice (segs, labels, seg_pinyin) into samples.
-
-    Yields dicts: {"text_list", "pinyin_list" (JSON str), "labels"}.
-    """
+def build_samples(segs, labels, seg_pinyin, sampling_cfg: dict, rng=random):
+    """Slice aligned segments at pauses, splitting long uninterrupted runs."""
     trunc_min = sampling_cfg["truncation_len_min"]
     trunc_max = sampling_cfg["truncation_len_max"]
     max_text_len = sampling_cfg["max_text_len"]
@@ -280,7 +189,7 @@ def build_samples(segs, labels, seg_pinyin, sampling_cfg: dict):
     n = len(segs)
     i = 0
     while i < n:
-        trunc_len = random.randint(trunc_min, trunc_max)
+        trunc_len = rng.randint(trunc_min, trunc_max)
 
         # 1. accumulate until the total length reaches trunc_len
         j = i
@@ -294,7 +203,6 @@ def build_samples(segs, labels, seg_pinyin, sampling_cfg: dict):
             continue
 
         exceeded = False
-        dropped = False
 
         # 2. keep going until a PAUSE segment preceded by a CHINESE segment.
         while j < n:
@@ -302,7 +210,7 @@ def build_samples(segs, labels, seg_pinyin, sampling_cfg: dict):
             if total > max_text_len:
                 exceeded = True
                 if total > ban_text_len:
-                    dropped = True
+                    # The next iteration continues from j without losing text.
                     break
             if exceeded:
                 if labels[j] != CHINESE_LABEL and j - 1 >= i and labels[j - 1] == CHINESE_LABEL:
@@ -312,12 +220,7 @@ def build_samples(segs, labels, seg_pinyin, sampling_cfg: dict):
                     break
             j += 1
 
-        if dropped:
-            i = j
-            continue
-
-        _emit = _make_sample(segs[i:j], labels[i:j], seg_pinyin[i:j],
-                             sampling_cfg["min_chinese_ratio"])
+        _emit = _make_sample(segs[i:j], labels[i:j], seg_pinyin[i:j], sampling_cfg["min_chinese_ratio"])
         if _emit is not None:
             yield _emit
 
@@ -355,486 +258,222 @@ def _make_sample(sample_segs, sample_labels, sample_pinyin, min_chinese_ratio):
 
     return {
         "text_list": text_list,
-        "pinyin_list": json.dumps(pinyin_flat, ensure_ascii=False),
+        "pinyin_list": pinyin_flat,
         "labels": out_labels,
     }
 
 
-def process_raw_text(raw_text: str, tokenizer, sampling_cfg: dict,
-                     max_non_chinese_len: int, mode: str):
-    """Full raw string -> list of sample dicts."""
+def process_raw_text(raw_text, tokenizer, sampling_cfg, max_non_chinese_len, mode="char", rng=random):
     text = preprocess_text(raw_text, tokenizer)
-    if len(text) <= 1:
-        return []
-    segs, labels, seg_pinyin = segment_text(
-        text, tokenizer, max_non_chinese_len, mode,
-        sampling_cfg["min_chinese_ratio"],
-    )
-    return list(build_samples(segs, labels, seg_pinyin, sampling_cfg))
-
-
-# ── Batch processors ──────────────────────────────────────────────────────────
-def process_pure_batch(batch, tokenizer, sampling_cfg, max_non_chinese_len, mode):
-    out_text, out_py, out_labels = [], [], []
-    for sentence_list in batch["sentences"]:
-        for raw_text in sentence_list:
-            for s in process_raw_text(raw_text, tokenizer, sampling_cfg,
-                                      max_non_chinese_len, mode):
-                out_text.append(s["text_list"])
-                out_py.append(s["pinyin_list"])
-                out_labels.append(s["labels"])
-    return {"text_list": out_text, "pinyin_list": out_py, "labels": out_labels}
-
-
-def process_parquet_batch(batch, tokenizer, text_columns, sampling_cfg,
-                          max_non_chinese_len, mode):
-    out_text, out_py, out_labels = [], [], []
-    for col in text_columns:
-        if col not in batch:
+    rows = []
+    # Treat discarded noise as a hard break instead of joining unrelated words.
+    for part in re.split(r"[^\u4e00-\u9fff\n]{%d,}|\n+" % (max_non_chinese_len + 1), text):
+        if len(part) <= 1:
             continue
-        for raw_text in batch[col]:
-            if not raw_text:
-                continue
-            for s in process_raw_text(raw_text, tokenizer, sampling_cfg,
-                                      max_non_chinese_len, mode):
-                out_text.append(s["text_list"])
-                out_py.append(s["pinyin_list"])
-                out_labels.append(s["labels"])
-    return {"text_list": out_text, "pinyin_list": out_py, "labels": out_labels}
-
-
-# ── Character pronunciation frequencies ───────────────────────────────────────
-def count_character_pinyins(ds: Dataset) -> dict[str, dict[str, float]]:
-    """Count the most probable pinyin for every character over the dataset.
-
-    Returns {char: {pinyin: probability}} normalized per character.
-    """
-    freq: dict[str, Counter] = defaultdict(Counter)
-    for sample in tqdm(ds, desc="Counting pronunciations"):
-        text_list = sample["text_list"]
-        labels = sample["labels"]
-        pinyin_raw = sample["pinyin_list"]
-        pinyin_list = json.loads(pinyin_raw) if isinstance(pinyin_raw, str) else pinyin_raw
-
-        cursor = 0
-        for seg, lab in zip(text_list, labels):
-            if lab == CHINESE_LABEL:
-                for ch, py in zip(seg, pinyin_list[cursor : cursor + len(seg)]):
-                    if py:
-                        freq[ch][py] += 1
-                cursor += len(seg)
-
-    normalized: dict[str, dict[str, float]] = {}
-    for ch, counts in freq.items():
-        total = sum(counts.values())
-        if total <= 0:
-            continue
-        normalized[ch] = {py: c / total for py, c in counts.items()}
-    return normalized
-
-
-def save_character_pinyin_frequency(freq: dict, vocabs_config_path: str) -> str:
-    """Write the frequency map next to the tokenizer vocab files."""
-    config_dir = os.path.dirname(os.path.abspath(vocabs_config_path))
-    with open(vocabs_config_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    rel = cfg["vocabs"].get("characters_pronounce_frequency",
-                            "characters_pronounce_frequency.json")
-    out_path = os.path.join(config_dir, rel)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(freq, f, ensure_ascii=False, indent=2)
-    return out_path
-
-
-# ── Loaders ───────────────────────────────────────────────────────────────────
-def _find_files(path: str, suffix: str) -> list[str]:
-    suffix_glob = "*." + suffix
-    if not path or not os.path.isdir(path):
-        return []
-    return sorted(glob.glob(os.path.join(path, "**", suffix_glob), recursive=True))
-
-
-def load_and_process_jsonl_source(tokenizer, jsonl_path, sampling_cfg,
-                                  max_non_chinese_len, mode, batch_size, num_proc):
-    jsonl_files = _find_files(jsonl_path, "jsonl")
-    print(f"[source] {jsonl_path}: {len(jsonl_files)} JSONL file(s) found")
-    if not jsonl_files:
-        print(f"[skip] JSONL not found: {jsonl_path}")
-        return None
-
-    def jsonl_generator():
-        for json_file in jsonl_files:
-            with open(json_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        items = json.loads(line)
-                        if isinstance(items, list):
-                            yield {"sentences": items}
-                    except json.JSONDecodeError:
-                        continue
-
-    ds = Dataset.from_generator(jsonl_generator)
-    ds = ds.map(
-        lambda batch: process_pure_batch(batch, tokenizer, sampling_cfg,
-                                         max_non_chinese_len, mode),
-        batched=True,
-        batch_size=batch_size,
-        num_proc=num_proc,
-        remove_columns=ds.column_names,
-        desc="Processing JSONL",
-    )
-    return ds
-
-
-def load_and_process_textonly_source(tokenizer, textonly_path, sampling_cfg,
-                                     max_non_chinese_len, mode, batch_size, num_proc):
-    text_files = _find_files(textonly_path, "txt")
-    print(f"[source] {textonly_path}: {len(text_files)} text file(s) found")
-    if not text_files:
-        print(f"[skip] Textfile not found: {textonly_path}")
-        return None
-
-    def text_generator():
-        for text_file in text_files:
-            with open(text_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    yield {"sentences": [line]}
-
-    ds = Dataset.from_generator(text_generator)
-    ds = ds.map(
-        lambda batch: process_pure_batch(batch, tokenizer, sampling_cfg,
-                                         max_non_chinese_len, mode),
-        batched=True,
-        batch_size=batch_size,
-        num_proc=num_proc,
-        remove_columns=ds.column_names,
-        desc="Processing TextOnly",
-    )
-    return ds
-
-
-def load_and_process_parquet_source(path, text_columns, tokenizer, sampling_cfg,
-                                    max_non_chinese_len, mode, batch_size, num_proc):
-    """Process one parquet source shard-by-shard."""
-    files = _find_files(path, "parquet")
-    if not files:
-        print(f"[skip] no parquet under: {path}")
-        return None
-
-    random.shuffle(files)  # pick shards in random order
-    print(f"[source] {path}: {len(files)} shard(s), columns={text_columns}")
-
-    processed_shards = []
-    for shard_path in tqdm(files, desc=f"Shards of {os.path.basename(os.path.normpath(path))}"):
-        meta = pq.read_metadata(shard_path)
-        available_cols = [c.name for c in meta.schema]
-        present = [c for c in text_columns if c in available_cols]
-        if not present:
-            continue
-
-        shard_ds = Dataset.from_parquet(
-            shard_path,
-            columns=present,
-            keep_in_memory=False
+        segs, labels, py = segment_text(
+            part, tokenizer, max_non_chinese_len, mode, sampling_cfg["min_chinese_ratio"]
         )
-
-        shard_ds = shard_ds.map(
-            lambda batch: process_parquet_batch(batch, tokenizer, present, sampling_cfg,
-                                                max_non_chinese_len, mode),
-            batched=True,
-            batch_size=batch_size,
-            num_proc=num_proc,
-            remove_columns=shard_ds.column_names,
-            desc=f"Processing {os.path.basename(shard_path)}",
-        )
-        processed_shards.append(shard_ds)
-
-    if not processed_shards:
-        return None
-    return concatenate_datasets(processed_shards)
+        rows.extend(build_samples(segs, labels, py, sampling_cfg, rng))
+    return rows
 
 
-# ── Train / val split & writing ───────────────────────────────────────────────
-def shuffled_train_test_split(ds: Dataset, test_size: float, seed: int):
-    n = len(ds)
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(n)
-
-    n_test = int(round(n * test_size))
-    test_idx = np.sort(perm[:n_test])
-    train_idx = np.sort(perm[n_test:])
-
-    train_ds = ds.select(train_idx.tolist())
-    test_ds = ds.select(test_idx.tolist())
-    return train_ds, test_ds
-
-
-def count_characters(ds: Dataset, num_proc: int) -> int:
-    def _count(batch):
-        return {"_nchars": [sum(len(t) for t in tl) for tl in batch["text_list"]]}
-
-    counts = ds.map(
-        _count,
-        batched=True,
-        batch_size=2048,
-        num_proc=num_proc,
-        remove_columns=ds.column_names,
-        desc="Counting characters",
-    )
-    return int(sum(counts["_nchars"]))
-
-
-def _write_mds_partition(args):
-    num_proc, shard_id, dataset_disk_path, out_dir, compression, size_limit = args
-    from datasets import Dataset
-
-    dataset = Dataset.load_from_disk(dataset_disk_path)  # mmap
-    local = os.path.join(out_dir, str(shard_id))
-    subset = dataset.shard(num_proc, shard_id, contiguous=True)
-
-    with MDSWriter(
-        out=local,
-        columns=_MDS_COLUMNS,
-        compression=compression,
-        size_limit=size_limit,
-    ) as writer:
-        for sample in subset:
-            writer.write({
-                "text_list": sample["text_list"],
-                "pinyin_list": sample["pinyin_list"],
-                "labels": sample["labels"],
-            })
-    return shard_id
-
-
-def save_train_as_mds(dataset: Dataset, out_dir: str, train_original_dir: str,
-                      num_proc: int, num_original_shards: int,
-                      compression, size_limit):
-    n = len(dataset)
-    os.makedirs(out_dir, exist_ok=True)
-    os.makedirs(train_original_dir, exist_ok=True)
-
-    dataset.save_to_disk(train_original_dir, num_shards=num_original_shards)
-
-    boundaries = np.linspace(0, n, num_proc + 1, dtype=int)
-    tasks = [
-        (num_proc, i, train_original_dir, out_dir, compression, size_limit)
-        for i in range(num_proc)
-        if boundaries[i + 1] > boundaries[i]
+def annotate(record):
+    gid, text = record
+    cfg, tok = _settings
+    sampling = cfg["sampling"]
+    rng = random.Random(seed(cfg["seed"], gid))
+    rows = [
+        row
+        for part in text.splitlines()
+        for row in process_raw_text(part, tok, sampling, sampling["max_non_chinese_seg_len"], rng=rng)
     ]
-
-    ctx = get_context("spawn")
-    with ctx.Pool(len(tasks)) as pool:
-        for _ in tqdm(pool.imap_unordered(_write_mds_partition, tasks),
-                      total=len(tasks), desc="Saving MDS partitions"):
-            pass
-
-    merge_index(out_dir, keep_local=True)
-
-
-# ── Val preparation ───────────────────────────────────────────────────────────
-def _prepare_val_batch(batch, tokenizer, val_cfg):
-    out_prefix, out_suffix, out_pinyin = [], [], []
-
-    no_context_prob = val_cfg.get("no_context_prob", 0.0)
-    forward_ratio = val_cfg.get("forward_ratio", 0.0)
-
-    for text_list, pinyin_json, labels in zip(
-        batch["text_list"], batch["pinyin_list"], batch["labels"]
-    ):
-        pinyin_list = json.loads(pinyin_json) if isinstance(pinyin_json, str) else pinyin_json
-        labels = list(labels)
-        count_chinese = sum(1 for lab in labels if lab == CHINESE_LABEL)
-        if count_chinese < 1:
+    items = []
+    for i, row in enumerate(rows):
+        sounds = row["pinyin_list"]
+        if tok.encode_pinyin_exact(sounds) is None:
             continue
-
-        k = random.randint(1, count_chinese)
-        if random.random() < no_context_prob:
-            sel, end, ch_off = select_span(labels, k, "bidirectional")
-            prefix_text = ""
-        else:
-            direction = "forward" if random.random() < forward_ratio else "backward"
-            sel, end, ch_off = select_span(labels, k, direction)
-            prefix_text = "".join(text_list[:sel])
-
-        suffix_text = "".join(text_list[sel:end])
-
-        char_prefix = chinese_segment_char_prefixes(text_list, labels)
-        char_off = char_prefix[sel]
-        num_chars = char_prefix[end] - char_prefix[sel]
-        pinyin_slice = pinyin_list[char_off : char_off + num_chars]
-
-        aug_syllables = build_val_pinyin(pinyin_slice, suffix_text, tokenizer, val_cfg)
-
-        out_prefix.append(prefix_text)
-        out_suffix.append(suffix_text)
-        out_pinyin.append(json.dumps(aug_syllables, ensure_ascii=False))
-
-    return {"prefix": out_prefix, "suffix": out_suffix, "pinyin": out_pinyin}
+        # One segment per character, including non-Chinese context runs.
+        chars, labels = row["text_list"], row["labels"]
+        row["text_list"] = list("".join(chars))
+        row["labels"] = [lab for seg, lab in zip(chars, labels) for _ in seg]
+        if len(tok.encode_context("".join(chars))) == len(row["labels"]):
+            items.append((seed(gid, i), row))
+    return gid, items
 
 
-# ── Main pipeline ─────────────────────────────────────────────────────────────
-def _deep_merge(base: dict, override: dict) -> dict:
-    out = dict(base)
-    for k, v in override.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _deep_merge(out[k], v)
-        else:
-            out[k] = v
-    return out
-
-
-def _resolve_placeholders(value, cfg):
-    """Resolve ${dataset.dataset_dir}-style placeholders in config strings."""
-    if isinstance(value, str):
-        dataset_dir = cfg.get("dataset_dir", "")
-        value = value.replace("${dataset.dataset_dir}", dataset_dir)
-        return value
-    if isinstance(value, list):
-        return [_resolve_placeholders(v, cfg) for v in value]
-    if isinstance(value, dict):
-        return {k: _resolve_placeholders(v, cfg) for k, v in value.items()}
-    return value
-
-
-def run_preprocess(cfg: dict, generate_val: bool = True):
-    """Run the full preprocessing pipeline from a merged dataset config."""
-    merged = _deep_merge(DEFAULT_CONFIG, cfg)
-    merged = _resolve_placeholders(merged, merged)
-
-    seg_cfg = merged["segmentation"]
-    mode = seg_cfg.get("mode", "word")
-    if mode not in ("char", "word"):
-        raise ValueError(f"Unknown segmentation mode: {mode!r} (expected 'char' or 'word')")
-
-    sampling = merged["sampling"]
-    output = merged["output"]
-    mds = merged["mds"]
-    val_cfg = merged["val_augmentation"]
-    proc = merged["processing"]
-
-    vocabs_config = merged["vocabs_config"]
-
-    from tokenizer import P2CTokenizer
-
-    tokenizer = P2CTokenizer.from_config(vocabs_config)
-
-    datasets_to_concat = []
-    for jsonl_path in merged["sources"].get("jsonl", []):
-        ds_jsonl = load_and_process_jsonl_source(
-            tokenizer, jsonl_path, sampling, sampling["max_non_chinese_seg_len"],
-            mode, proc["batch_size"], proc["num_proc"],
-        )
-        if ds_jsonl is not None:
-            datasets_to_concat.append(ds_jsonl)
-
-    for textonly_path in merged["sources"].get("textonly", []):
-        ds_textonly = load_and_process_textonly_source(
-            tokenizer, textonly_path, sampling, sampling["max_non_chinese_seg_len"],
-            mode, proc["batch_size"], proc["num_proc"],
-        )
-        if ds_textonly is not None:
-            datasets_to_concat.append(ds_textonly)
-
-    for entry in merged["sources"].get("parquet", []):
-        ds_src = load_and_process_parquet_source(
-            entry["path"], entry["columns"], tokenizer, sampling,
-            sampling["max_non_chinese_seg_len"], mode,
-            proc["batch_size"], proc["num_proc"],
-        )
-        if ds_src is not None:
-            datasets_to_concat.append(ds_src)
-
-    if not datasets_to_concat:
-        raise RuntimeError("No data sources found — nothing to process.")
-
-    ds = concatenate_datasets(datasets_to_concat)
-
-    # Count per-character pronunciations (normalized frequencies) and save
-    # them as a part of the tokenizer.
-    freq = count_character_pinyins(ds)
-    freq_path = save_character_pinyin_frequency(freq, vocabs_config)
-    # Validation is materialized by this same tokenizer. It was constructed
-    # before counting, so explicitly replace any previously loaded frequency
-    # table with the artifact just written for this run.
-    tokenizer.load_character_pinyin_frequency(freq_path)
-    print(f"Character pinyin frequencies -> {freq_path} ({len(freq)} chars)")
-
-    total_chars = count_characters(ds, proc["num_proc"])
-
-    # Train / val split
-    train_ds, val_ds = shuffled_train_test_split(
-        ds, test_size=1 - sampling["split_ratio"], seed=proc["shuffle_seed"]
+def encode_train(gid, sid, row, tok):
+    encoded = iter(tok.encode_pinyin_exact(row["pinyin_list"]))
+    return dict(
+        id=sid,
+        group=gid,
+        text=tok.encode_context("".join(row["text_list"])),
+        pinyin=[next(encoded) + 1 if lab == CHINESE_LABEL else 0 for lab in row["labels"]],
     )
 
-    # Train -> MDS parallel
-    save_train_as_mds(
-        train_ds, output["train_dir"], output["train_original_dir"],
-        proc["num_proc"], output["num_original_shards"],
-        mds["compression"], mds["size_limit"],
-    )
 
-    # Save original validation dataset
-    val_ds.save_to_disk(output["val_original_dir"], num_shards=output["num_val_shards"])
+def construct(cfg, dataset, corpus, root, tok):
+    global _settings
+    _settings = cfg, tok
+    words = {w for w, *_ in encoded_terms(cfg["reference_dict"], tok)}
+    external = set()
+    if cfg["external_terms"] == "jieba":
+        with jieba.get_dict_file() as source:
+            for line in source:
+                word, _, tag = line.decode().split()
+                if tag.startswith("n") and cfg["validation"]["min_term_length"] <= len(word) <= 8:
+                    external.add(word)
+    elif cfg["external_terms"]:
+        external = {w.strip() for w in Path(cfg["external_terms"]).read_text().splitlines() if w.strip()}
+    # OOV is relative to the original dictionary, never the pruned vocabulary.
+    pool = EvaluationPool(corpus, cfg, tok, words, external)
+    del words, external
+    freq = defaultdict(Counter)
+    lengths = cfg["sampling"]
+    if not (
+        1 <= lengths["max_target_len"] <= 32
+        and 1
+        <= lengths["truncation_len_min"]
+        <= lengths["truncation_len_max"]
+        <= lengths["max_text_len"]
+        <= lengths["ban_text_len"]
+        < 128
+    ):
+        raise ValueError("Invalid target or sample length limits")
+    policy = dict(dataset["online_policy"], max_target_len=lengths["max_target_len"])
+    stats = Counter()
+    shards = []
+    counts = Counter()
 
-    if generate_val:
-        val_ds = Dataset.load_from_disk(output["val_original_dir"])
-        val_ds_prepared = val_ds.map(
-            lambda batch: _prepare_val_batch(batch, tokenizer, val_cfg),
-            batched=True,
-            batch_size=1024,
-            num_proc=1,
-            desc="Preparing val",
-            remove_columns=val_ds.column_names,
-        )
-        val_ds_prepared.save_to_disk(output["val_dir"], num_shards=output["num_val_shards"])
+    with get_context("fork").Pool(cfg["workers"]) if cfg["workers"] > 1 else nullcontext() as workers:
 
-    print(f"Total samples    : {len(ds) / 1e6:.1f}M rows")
-    print(f"Total characters : {total_chars / 1e9:.2f}B")
-    print(f"Train            : {len(train_ds) / 1e6:.1f}M rows -> {output['train_dir']} (MDS)")
-    print(f"Val              : -> {output['val_dir']} (HF Datasets)")
-    print(f"Segmentation mode: {mode}")
+        def process(rows):
+            for chunk in batched(rows, 1024):
+                yield from workers.imap(annotate, chunk, chunksize=8) if workers else map(annotate, chunk)
+
+        for split in ("val", "test"):
+            for src, dom, prob in corpus.groups(split):
+                for gid, items in process(corpus.rows(split, src, dom)):
+                    pool.add(split, src, dom, prob, gid, items)
+            pool.general(split)
+        # Count only possible reference spans. Check full records before cutting.
+        possible = pool.vocab["val"] | pool.vocab["test"]
+        widths = sorted(set(map(len, possible)))
+        reserve_widths = [n for n in widths if n >= cfg["validation"]["min_term_length"]]
+        pre = Counter()
+        for src, dom, _ in corpus.groups("train"):
+            for _, text in corpus.rows("train", src, dom):
+                pre.update(w for w, _ in matches(text, possible, reserve_widths))
+        for split in ("val", "test"):
+            pool.reserve(split, pre)
+        blocked = set(pool.reserved)
+        del pre
+        pool.vocab.clear()
+        pool.seen.clear()
+        banned_widths = sorted(set(map(len, blocked)))
+
+        def eligible(src, dom):
+            for gid, text in corpus.rows("train", src, dom):
+                if next(matches(text, blocked, banned_widths), None):
+                    stats["excluded_groups"] += 1
+                    continue
+                yield gid, text
+
+        def training_rows(src, dom):
+            for gid, items in process(eligible(src, dom)):
+                for sid, row in items:
+                    text = "".join(row["text_list"])
+                    if seed(text) in pool.long:
+                        stats["duplicate_samples"] += 1
+                        continue
+                    if next(matches(text, blocked, banned_widths), None):
+                        stats["excluded_samples"] += 1
+                        continue
+                    counts.update(w for w, _ in matches(text, possible, widths))
+                    packed = encode_train(gid, sid, row, tok)
+                    for ch, py in zip(text, packed["pinyin"]):
+                        if py:
+                            freq[ch][syllables[py - 1]] += 1
+                    stats["train_chars"] += len(row["pinyin_list"])
+                    _, y, _ = _select_suffix(
+                        row["text_list"],
+                        row["pinyin_list"],
+                        row["labels"],
+                        policy,
+                        0,
+                        random.Random(seed(dataset["shuffle"]["seed"], 0, sid)),
+                    )
+                    stats["target_chars"] += len(y)
+                    yield packed
+
+        syllables = tok.pinyin_tokens
+        for src, dom, prob in corpus.groups("train"):
+            previous = stats["target_chars"]
+            for shard in write_shards(
+                root / "train",
+                training_rows(src, dom),
+                cfg["shard_bytes"],
+                train_schema,
+                source=src,
+                industry=dom,
+                probability=prob,
+                max_target_len=lengths["max_target_len"],
+            ):
+                shard["target_chars"] = stats["target_chars"] - previous
+                previous = stats["target_chars"]
+                shards.append(shard)
+    if not shards:
+        raise ValueError("No usable training samples")
+    (root / "train/index.json").write_text(json.dumps(dict(shards=shards), indent=2))
+    normalized = {c: {p: n / sum(v.values()) for p, n in v.items()} for c, v in freq.items()}
+    (root / "frequency.json").write_text(json.dumps(normalized, ensure_ascii=False))
+    tok.load_character_pinyin_frequency(root / "frequency.json")
+    if any(counts[w] for w in blocked):
+        raise ValueError("Reserved term in training data")
+    index = TermDictionary(cfg["reference_dict"], tok, **dataset["term_retrieval"])
+    report = dict(training=stats, train_rows=sum(s["samples"] for s in shards), shortages=pool.limits)
+    for split in ("val", "test"):
+        report[split] = pool.finish(root, split, index, counts, stats["train_chars"], cfg["shard_bytes"])
+    (root / "reserved.json").write_text(json.dumps(pool.reserved, ensure_ascii=False))
+    (root / "report.json").write_text(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))
+    return report
 
 
-# CLI fallback (hydra is the primary entry point via main.py).
-def main():
-    parser = argparse.ArgumentParser(description="PhonoP2C preprocessing pipeline")
-    parser.add_argument("--config", default="config/dataset/pretrain_v2.yaml",
-                        help="Merged dataset/preprocessor config yaml")
-    parser.add_argument("--preprocess", action="store_true",
-                        help="Run the preprocessing pipeline to generate train/val datasets.")
-    parser.add_argument("--generate_val", action="store_true",
-                        help="Generate validation dataset from existing preprocessed data.")
-    args = parser.parse_args()
-
-    with open(args.config, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-
-    if args.preprocess:
-        run_preprocess(cfg, generate_val=args.generate_val)
-    elif args.generate_val:
-        from tokenizer import P2CTokenizer
-
-        merged = _resolve_placeholders(_deep_merge(DEFAULT_CONFIG, cfg), cfg)
-        tokenizer = P2CTokenizer.from_config(merged["vocabs_config"])
-        val_ds = Dataset.load_from_disk(merged["output"]["val_original_dir"])
-        val_ds_prepared = val_ds.map(
-            lambda batch: _prepare_val_batch(batch, tokenizer, merged["val_augmentation"]),
-            batched=True,
-            batch_size=1024,
-            num_proc=1,
-            desc="Preparing val",
-            remove_columns=val_ds.column_names,
-        )
-        val_ds_prepared.save_to_disk(merged["output"]["val_dir"],
-                                     num_shards=merged["output"]["num_val_shards"])
-
-
-if __name__ == "__main__":
-    main()
+def run_preprocess(config):
+    cfg = OmegaConf.to_container(config.preprocess, resolve=True)
+    dataset = OmegaConf.to_container(config.dataset, resolve=True)
+    root = Path(dataset["dataset_dir"])
+    root.mkdir(parents=True, exist_ok=True)
+    if any(root.iterdir()):
+        raise FileExistsError(f"Choose an empty output directory: {root}")
+    tok = P2CTokenizer.from_config(dataset["vocabs_config"])
+    if tok.context_vocab_size > 65536 or tok.pinyin_vocab_size >= 65536 or tok.chinese_vocab_size > 65536:
+        raise ValueError("V3 token IDs must fit uint16")
+    with TemporaryDirectory(dir=root) as tmp:
+        stage = Path(tmp)
+        vocab = Path(dataset["vocabs_config"])
+        files = [vocab, Path(cfg["reference_dict"]) / "dict.csv"]
+        files += [
+            vocab.parent / path
+            for key, path in yaml.safe_load(vocab.read_text())["vocabs"].items()
+            if key.endswith("_vocab")
+        ]
+        if cfg["external_terms"] == "jieba":
+            files.append(Path(jieba.__file__).parent / "dict.txt")
+        elif cfg["external_terms"]:
+            files.append(Path(cfg["external_terms"]))
+        hashes = {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+        corpus = Corpus(stage / "groups.db", cfg)
+        with closing(corpus.db):
+            for src, domain, gid, parts, prob in records(cfg, hashes):
+                clean = [preprocess_text(s, tok) for s in parts if s]
+                corpus.add(src, domain, gid, [s for s in clean if s], prob)
+            corpus.freeze()
+            report = construct(cfg, dataset, corpus, stage, tok)
+        (stage / "groups.db").unlink()
+        hashes["frequency.json"] = hashlib.sha256((stage / "frequency.json").read_bytes()).hexdigest()
+        (stage / "sha256.json").write_text(json.dumps(hashes, indent=2))
+        (stage / "config.json").write_text(json.dumps(dict(preprocess=cfg, dataset=dataset), indent=2))
+        for path in stage.iterdir():
+            path.rename(root / path.name)
+    return report

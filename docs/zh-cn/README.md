@@ -8,13 +8,13 @@ PhonoP2C 根据中文上文和拼音音节生成汉字。本仓库提供从语�
 
 | 任务 | 文档 | 内容 |
 | --- | --- | --- |
-| 准备训练数据 | [数据预处理](preprocess.md) | 语料抽样、规范化、拼音标注、MDS / Arrow 数据集及训练数据层 |
+| 准备训练数据 | [数据预处理](preprocess.md) | 语料抽样、规范化、拼音标注、Arrow IPC 数据集及训练数据层 |
 | 训练与理解模型 | [模型与训练](train.md) | 编码器与解码器、训练配置、损失、评估与检查点 |
 | 试用和部署模型 | [导出与推理](export.md) | PyTorch 推理演示、ExecuTorch 导出、量化及 v2.2 模型包构建 |
 
 ## 从语料到部署
 
-1. 按 [数据集配置](../../config/dataset/pretrain_v2.yaml)准备语料；需要抽样时先配置并运行 `tools/subset.py`。
+1. 按 [数据集配置](../../config/preprocess/pretrain_v3.yaml)准备语料。
 2. 在仓库根目录运行 `pixi run python main.py task=preprocess`，生成训练与验证数据。
 3. 调整训练与设备配置后，运行 `pixi run python main.py task=train`，得到包含 `pre_model/` 和 `post_model/` 的检查点。
 4. 用 `pixi run python demo.py --checkpoint <checkpoint-dir> --text "今天" --pinyin tian qi hen hao` 试用检查点。

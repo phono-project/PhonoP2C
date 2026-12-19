@@ -30,9 +30,5 @@ ece_top_k: 5
 beam_width: 3
 # Samples decoded per batched beam-search call (tune to fit VRAM).
 beam_chunk_size: 64
-# Strided sampling rate: decode every stride-th val sample (in dataset order)
-# for an even, source-unbiased subset.  Set 1 to decode every sample.
-beam_search_stride: 32
-
-# Task type is Train.
-task_type: "train"
+full_beam: false
+paired_retrieval: true

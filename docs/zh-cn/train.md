@@ -7,7 +7,7 @@
 在本项目目录使用项目自己的 pixi 环境：
 
 ```sh
-pixi run python main.py task=train dataset=pretrain_v2
+pixi run python main.py task=train dataset=pretrain_v3
 pixi run python main.py task=train --cfg job --resolve
 pixi run test
 ```
@@ -23,9 +23,9 @@ pixi run test
 | 配置 | 当前设置 |
 | --- | --- |
 | [base.yaml](../../config/model/base.yaml) | 维度 768；pre 为 8 层因果解码器，post 为 4 层双向拼音编码器；自注意力维度 256、4 heads；FFN 维度 2048；最大中文／拼音长度 128／32 |
-| [train.yaml](../../config/task/train.yaml) | 7 epochs；batchsize 4096；AdamW；最大学习率 4e-4，最小 4e-5；betas [0.9, 0.95]；weight decay 1e-3；warmup 7500，decay 150000 steps；梯度裁剪 1.0 |
+| [train.yaml](../../config/task/train.yaml) | 7 epochs；global batchsize 4096；AdamW；最大学习率 4e-4，最小 4e-5；betas [0.9, 0.95]；weight decay 1e-3；warmup 7500，decay ≤ 150000 steps；梯度裁剪 1.0 |
 | 损失 | CE；`unconditional_loss_lambda=1.0`；focal 和 label smoothing 是可选配置，并非当前默认 |
-| 自由解码验证 | beam width 3；chunk size 64；stride 32，按验证数据顺序每隔若干样本取一条，不等于按来源随机抽样 |
+| 自由解码验证 | beam width 3；chunk size 64；固定分层子集，末步全量 |
 | [system/default.yaml](../../config/system/default.yaml) | CUDA、bf16、float8 线性层训练加速、8-bit 优化器、compile；gradient checkpointing 默认开启，当前 DDP 路径会禁用并提示 |
 
 训练时 float8 加速与部署 W8A8 量化是不同阶段，不能互相替代说明。导出与校准参见 [export.md](export.md)。
@@ -52,7 +52,15 @@ post 也支持 `convnext_v2_1d`，可与 `mhsa` 混用。`kernel_size` 指定单
 
 [Trainer](../../tasks/train.py)加载 tokenizer、训练流与冻结验证集，构建 pre/post 及损失包装器，执行前向、反向、裁剪和调度。分布式路径处理 token 数加权；保存时由主进程分别写出 pre/post 的 `save_pretrained` 产物。
 
-验证中的逐 token ACC、Top-K ACC、S-ACC 和 ECE 使用 teacher-forced 条件 logits；它们不等于自由解码的候选整串命中率。Trainer 另对按 stride 选出的样本运行 beam 解码。发布比较时应明确使用哪一类指标、分母、样本选择、beam 宽度及展示候选数量。
+验证中的逐 token ACC、Top-K ACC、S-ACC 和 ECE 使用 teacher-forced 条件 logits；它们不等于自由解码的候选整串命中率。Trainer 另对按固定清单选出的样本运行 beam 解码。发布比较时应明确使用哪一类指标、分母、样本选择、beam 宽度及展示候选数量。
+
+### 查看训练指标
+
+W&B 的 `train` 记录损失、学习率、梯度范数、每字召回数和召回词频直方图。`val` 展示通用集的条件损失、字和整串准确率、Beam 整串命中率、召回净增益和破坏率。`retrieval` 展示专项整词准确率、整词及整串净增益和错误候选桶的破坏率。`generalization` 展示预留词增益、稀有 OOV 默认整词准确率和扩词后的整词增益。
+
+同一输入上，`Retrieval-Gain` 比较 Beam 首选整串命中率，`Term-Gain` 比较首选目标词跨度的命中率。两者默认用真实召回减去仅有 dummy 的结果。`OOV-Extended-Term-Gain` 用扩展词典减去默认词典。差值乘 100 得到百分点。缺少对照或样本的指标不上传。
+
+检查点目录中的 `validation.jsonl` 每行保存一步内一个验证集的完整指标，包含行业、来源、拼写等切片。`mix.jsonl` 保存 32 步和 128 步的训练混合比例与输入统计。
 
 训练产物应附带：解析配置与随机种子、源码提交、数据与划分标识、词表及读音频率哈希、checkpoint 哈希；部署产物另附导出／校准配置、工具版本与二进制构建信息。当前目录中的 YAML 不能替代历史记录。
 
