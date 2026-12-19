@@ -1,0 +1,11 @@
+defaults:
+  - small_selfkv3_term_retrieval
+  - _self_
+
+# Keep split embeddings and post-side pinyin KV. No term_mhca means no terms encoder.
+pre_model:
+  layers:
+    - {self_kv: true, pinyin_mhca: true, ffn: true}
+    - {self_kv: false, pinyin_mhca: false, ffn: true}
+    - {self_kv: true, pinyin_mhca: true, term_mhca: false, ffn: true}
+    - {self_kv: true, pinyin_mhca: false, ffn: true}

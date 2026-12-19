@@ -1,0 +1,9 @@
+defaults:
+  - small_selfkv3_no_retrieval
+  - _self_
+
+pre_model:
+  ffn_common_dim: 2560
+
+post_model:
+  ffn_common_dim: 2560

@@ -1,0 +1,9 @@
+train:
+  log_with_wandb: true
+  project_name: PhonoP2C-v2
+  run_name: Base-Beta-00-datasetV3-dictV1pruned
+  notes: V3 training with frozen eval1 suites and the statistically pruned V1 dictionary.
+  checkpoint_dir: ./checkpoints/base-beta-00-datasetv3-dictv1pruned
+  histogram_interval: 10000
+  val_interval: 5000
+  save_interval: 1

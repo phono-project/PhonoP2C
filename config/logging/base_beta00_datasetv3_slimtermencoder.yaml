@@ -1,0 +1,9 @@
+train:
+  log_with_wandb: true
+  project_name: PhonoP2C-v2
+  run_name: Base-Beta-00-datasetV3-SlimTermEncoder
+  notes: Beta-00 with two 256-wide term blocks, attention 128, FFN 768 and 64 channels each for cross K and V.
+  checkpoint_dir: ./checkpoints/base-beta-00-datasetv3-slimtermencoder
+  histogram_interval: 10000
+  val_interval: 5000
+  save_interval: 1
