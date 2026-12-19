@@ -3,7 +3,7 @@ from copy import deepcopy
 import torch
 
 from datasets_pipeline.dataset import collate_terms, term_model_inputs
-from datasets_pipeline.term_retrieval import TermDictionary, TermHit
+from dicts_pipeline.term_retrieval import TermDictionary, TermHit
 from loss import get_loss_fn
 from model.attn import MHCALayer
 from model.beam_search import beam_search_batch

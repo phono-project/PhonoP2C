@@ -1,8 +1,8 @@
 import numpy as np
 import pyarrow.parquet as pq
 
-from datasets_pipeline.dict_statistics import classify, partitions, save
-from datasets_pipeline.term_retrieval import TermHit
+from dicts_pipeline.dict_statistics import classify, partitions, save
+from dicts_pipeline.term_retrieval import TermHit
 
 
 def test_classify_preserves_boundary_and_truncation():
@@ -50,8 +50,8 @@ def test_selected_matches_training_transform(tmp_path, tokenizer):
     import json
     import random
     from datasets_pipeline.dataset import transform_pinyin_predict_train
-    from datasets_pipeline.dict_statistics import scan
-    from datasets_pipeline.term_retrieval import TermDictionary
+    from dicts_pipeline.dict_statistics import scan
+    from dicts_pipeline.term_retrieval import TermDictionary
 
     (tmp_path / "dict.csv").write_text(
         "word,pinyin\n中国,zhong guo\n中国人,zhong guo ren\n国人,guo ren\n",

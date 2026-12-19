@@ -5,7 +5,7 @@ import pyarrow.parquet as pq
 import pytest
 from omegaconf import OmegaConf
 
-from datasets_pipeline.dict_prune import run_dict_prune
+from dicts_pipeline.dict_prune import run_dict_prune
 
 
 def test_uncapped_thresholds_and_stable_order(tmp_path):

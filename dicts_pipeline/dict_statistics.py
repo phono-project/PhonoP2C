@@ -17,8 +17,8 @@ from omegaconf import OmegaConf
 from streaming.base.format.mds.reader import MDSReader
 
 from tokenizer import P2CTokenizer
-from .dataset import _select_suffix
-from .pinyin import augment_pinyin_sequence, sample_pinyin_list
+from datasets_pipeline.dataset import _select_suffix
+from datasets_pipeline.pinyin import augment_pinyin_sequence, sample_pinyin_list
 from .term_retrieval import TermDictionary, encoded_terms
 
 MODES = ("full", "abbreviated", "boundary_full", "boundary_abbreviated")

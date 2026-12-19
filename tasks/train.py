@@ -40,7 +40,7 @@ from datasets_pipeline import (
     P2CStreamingDataset,
 )
 from datasets_pipeline.dataset import collate_terms, term_model_inputs
-from datasets_pipeline.term_retrieval import TermDictionary
+from dicts_pipeline.term_retrieval import TermDictionary
 from model.config import build_configs_from_dict, build_terms_config
 from model.convnext import ConvNeXtV2Block1d
 from model.model import PhonoP2CPreModel, PhonoP2CPostModel
