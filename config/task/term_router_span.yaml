@@ -1,0 +1,6 @@
+defaults:
+  - term_router
+  - _self_
+
+# Keep only the two same-span scalars. No dictionary experience required.
+stats_dir: null

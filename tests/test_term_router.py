@@ -42,14 +42,17 @@ def test_references_only_affect_labels(example, tokenizer):
     assert pack([empty], index, stats)[6].shape == (0, 16)
 
 
-def test_router_gradients(example):
+@pytest.mark.parametrize("span_only", [False, True])
+def test_router_gradients(example, span_only):
     index, row, stats = example
     model = SimpleNamespace(
         text_embed=torch.nn.Embedding(20000, 16),
         pinyin_embed=torch.nn.Embedding(2000, 16),
         post_model=SimpleNamespace(encode_hidden=lambda x, *args: x),
     )
-    router = RelevanceRouter(16)
+    router = RelevanceRouter(16, span_only=span_only)
+    if span_only:
+        stats = None
     logits = score(model, router, pack([row], index, stats))
     assert logits.shape == (3,)
     logits.sum().backward()
@@ -69,3 +72,16 @@ def test_token_threshold_and_paired_metrics(example):
     assert result["token_cut"] == pytest.approx(2 / 3)
     assert result["term_loss_pp"] == result["loss1_pp"] == 100
     assert result["loss3_pp"] == 0
+
+
+def test_span_only_features(example, tokenizer):
+    index, row, stats = example
+    empty = encode_example(tokenizer, "", "我", ["wo"], index)
+    # Both the boundary and ordinary words compete over the same two characters.
+    small = pack([empty, row], index, None)
+    full = pack([empty, row], index, stats)
+    np.testing.assert_array_equal(small[6], full[6][:, [0, 11]])
+    np.testing.assert_array_equal(small[6], [[2 / 4, 3 / 16]] * 3)
+    assert pack([empty], index, None)[6].shape == (0, 2)
+    one = dict(row, retrieval_terms=row["retrieval_terms"][:1])
+    np.testing.assert_array_equal(pack([one], index, None)[6], [[2 / 4, 1 / 16]])

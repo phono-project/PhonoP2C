@@ -214,7 +214,8 @@ def experiment(cfg, out, log):
     tok = P2CTokenizer.from_config(dataset["vocabs_config"])
     tok.load_character_pinyin_frequency(base / "frequency.json")
     model = load_frozen(Path(task.checkpoint), tok)
-    router = RelevanceRouter(model.text_embed.embedding_dim)
+    span_only = task.stats_dir is None
+    router = RelevanceRouter(model.text_embed.embedding_dim, span_only=span_only)
     log(
         {
             "router/parameters": sum(p.numel() for p in router.parameters()),
@@ -222,7 +223,7 @@ def experiment(cfg, out, log):
         }
     )
     index = TermDictionary(dataset["dict_dir"], tok, **dataset["term_retrieval"])
-    stats = priors(Path(task.stats_dir), dataset, index.size)
+    stats = None if span_only else priors(Path(task.stats_dir), dataset, index.size)
     train = Training(dataset, tok, index, task.batch_size)
     if task.steps + task.calibration_steps > len(train):
         raise ValueError("Training and calibration must fit in one permutation")
@@ -249,12 +250,13 @@ def experiment(cfg, out, log):
         if suite == "extended":
             path = base / "val/generalization"
             directory = Path(dataset["extended_dict_dir"])
-            original = (Path(dataset["dict_dir"]) / "dict.csv").read_bytes()
-            with (directory / "dict.csv").open("rb") as stream:
-                if stream.read(len(original)) != original:
-                    raise ValueError("Extended vocabulary must append to the original dictionary")
+            if stats is not None:
+                original = (Path(dataset["dict_dir"]) / "dict.csv").read_bytes()
+                with (directory / "dict.csv").open("rb") as stream:
+                    if stream.read(len(original)) != original:
+                        raise ValueError("Extended vocabulary must append to the original dictionary")
             active = TermDictionary(directory, tok, **dataset["term_retrieval"])
-            features = np.pad(stats, ((0, active.size - index.size), (0, 0)))
+            features = None if span_only else np.pad(stats, ((0, active.size - index.size), (0, 0)))
         else:
             active, features = index, stats
         print("evaluating", suite, flush=True)

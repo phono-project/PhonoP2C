@@ -88,3 +88,5 @@ pixi run --as-is python main.py task=term_router dataset=pretrain_v3_eval1 model
 使用原始 Slim 检查点、原词典和 train 上的 dict_experience_10m。只优化 Router 的投影和相关性分类器。正例要求未提交的完整词段与目标相同。拼音特征来自 Post，字特征来自共享嵌入，统计特征包含匹配次数、是否有匹配和每字截断 NLL。扩展词典必须在原词典末尾追加，新词的统计特征为零。
 
 训练后用同一轮接下来的 32 批按实际词长标定全局分数阈值。每个阈值保留分数大于等于阈值的整词。对 val 各集在同一批上重跑原始召回及各档 Beam 3。token_cut 不计 dummy。positive_retention 以所有原本正确的候选为分母，term_retention 只看原本已召回的标注词，loss1_pp 和 term_loss_pp 为基线减路由后的准确率百分点。检查点目录保存路由权重、阈值和各分组计数。评测重复执行 Post，不能据此推算部署延迟。
+
+辅助特征消融使用上面的命令，将任务和日志组换成 `task=term_router_span logging=slim_relevance_span`。此版本设置 `stats_dir: null`，不加载经验表。仅拼接两个浮点数，分别为未提交字数除以 4，以及召回截断后同起点、同未提交字数的命中数除以 16。计数包含自身，不去重，不裁剪。输入从 208 维降至 194 维。每个版本独立训练和标定阈值。
