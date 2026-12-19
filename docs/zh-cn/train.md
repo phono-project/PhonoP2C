@@ -90,3 +90,5 @@ pixi run --as-is python main.py task=term_router dataset=pretrain_v3_eval1 model
 训练后用同一轮接下来的 32 批按实际词长标定全局分数阈值。每个阈值保留分数大于等于阈值的整词。对 val 各集在同一批上重跑原始召回及各档 Beam 3。token_cut 不计 dummy。positive_retention 以所有原本正确的候选为分母，term_retention 只看原本已召回的标注词，loss1_pp 和 term_loss_pp 为基线减路由后的准确率百分点。检查点目录保存路由权重、阈值和各分组计数。评测重复执行 Post，不能据此推算部署延迟。
 
 辅助特征消融使用上面的命令，将任务和日志组换成 `task=term_router_span logging=slim_relevance_span`。此版本设置 `stats_dir: null`，不加载经验表。仅拼接两个浮点数，分别为未提交字数除以 4，以及召回截断后同起点、同未提交字数的命中数除以 16。计数包含自身，不去重，不裁剪。输入从 208 维降至 194 维。每个版本独立训练和标定阈值。
+
+Span3 使用 `task=term_router_span3 logging=slim_relevance_span3`，继承 Span2 的训练和评测参数。未提交字数和已提交字数（原词长减未提交字数）分别以 1 到 6 为阈值，同跨度命中数以 2、4、8、16、32 为阈值。达到阈值的位为 1，共 17 位。无简拼比例或经验表。与 Span2 对比时，编码方式和已提交长度同时发生变化。

@@ -6,13 +6,30 @@ import numpy as np
 import torch
 from torch import nn
 
+LENGTH_THRESHOLDS = np.arange(1, 7)
+COUNT_THRESHOLDS = np.array([2, 4, 8, 16, 32])
+SPAN3_DIM = 2 * len(LENGTH_THRESHOLDS) + len(COUNT_THRESHOLDS)
+
+
+def encode_span3(features):
+    """Thermometers for remaining characters, committed characters and same-span hits."""
+    spans = np.asarray(features, dtype=np.int64).reshape(-1, 3)
+    return np.concatenate(
+        (
+            spans[:, :1] >= LENGTH_THRESHOLDS,
+            spans[:, 1:2] >= LENGTH_THRESHOLDS,
+            spans[:, 2:] >= COUNT_THRESHOLDS,
+        ),
+        axis=1,
+    ).astype(np.float32)
+
 
 class RelevanceRouter(nn.Module):
-    def __init__(self, width, *, span_only=False):
+    def __init__(self, width, *, span_only=False, span3=False):
         super().__init__()
         self.query = nn.Sequential(nn.Linear(width, 64), nn.LayerNorm(64))
         self.key = nn.Sequential(nn.Linear(width, 64), nn.LayerNorm(64))
-        aux_dim = 2 if span_only else 16
+        aux_dim = SPAN3_DIM if span3 else (2 if span_only else 16)
         self.head = nn.Sequential(nn.Linear(192 + aux_dim, 32), nn.SiLU(), nn.Linear(32, 1))
 
     def forward(self, hidden, embeddings, positions, chars, owners, weights, features):
@@ -26,10 +43,11 @@ class RelevanceRouter(nn.Module):
         return self.head(torch.cat((q, k, q * k, features), -1)).flatten()
 
 
-def pack(rows, index, stats):
+def pack(rows, index, stats, *, span3=False):
     """Flatten jagged spans. Reference text is used only for binary labels."""
     tok = index.tokenizer
-    # With no priors, use only uncommitted length and same-span hit count.
+    if span3 and stats is not None:
+        raise ValueError("Span3 does not use experience statistics")
     if stats is not None:
         syllables = tok.pinyin_tokens
     sounds, offsets, positions, chars, features, labels, ids, sizes = [], [0], [], [], [], [], [], []
@@ -44,7 +62,9 @@ def pack(rows, index, stats):
             a, n = hit.start, len(hit.char_ids)
             b = a + n
             ambiguity = counts[a, n]
-            if stats is None:
+            if span3:
+                features.append((n, int(index.lengths[hit.term_id]) - n, ambiguity))
+            elif stats is None:
                 features.append((n / 4, ambiguity / 16))
             else:
                 width = int(index.lengths[hit.term_id])
@@ -78,7 +98,9 @@ def pack(rows, index, stats):
     # Linearly increasing position weights distinguish reversed words.
     local = np.arange(1, len(chars) + 1) - (sizes.cumsum() - sizes)[owners]
     weights = 2 * local / (sizes * (sizes + 1))[owners]
-    if stats is None:
+    if span3:
+        features = encode_span3(features)
+    elif stats is None:
         features = np.asarray(features, np.float32).reshape(-1, 2)
     else:
         features = np.column_stack((np.asarray(features, np.float32).reshape(-1, 13), stats[ids]))

@@ -42,18 +42,18 @@ def test_references_only_affect_labels(example, tokenizer):
     assert pack([empty], index, stats)[6].shape == (0, 16)
 
 
-@pytest.mark.parametrize("span_only", [False, True])
-def test_router_gradients(example, span_only):
+@pytest.mark.parametrize("span_only,span3", [(False, False), (True, False), (True, True)])
+def test_router_gradients(example, span_only, span3):
     index, row, stats = example
     model = SimpleNamespace(
         text_embed=torch.nn.Embedding(20000, 16),
         pinyin_embed=torch.nn.Embedding(2000, 16),
         post_model=SimpleNamespace(encode_hidden=lambda x, *args: x),
     )
-    router = RelevanceRouter(16, span_only=span_only)
+    router = RelevanceRouter(16, span_only=span_only, span3=span3)
     if span_only:
         stats = None
-    logits = score(model, router, pack([row], index, stats))
+    logits = score(model, router, pack([row], index, stats, span3=span3))
     assert logits.shape == (3,)
     logits.sum().backward()
     assert all(p.grad is not None for p in router.parameters())
@@ -102,3 +102,23 @@ def test_router_dashboard():
     assert len(rows) == 1
     assert rows[0][:3] == ["general", 0.4, 0.401]
     assert rows[0][columns.index("term_retention")] is None
+
+
+def test_span3_thermometers(example, tokenizer):
+    from model.term_router import encode_span3
+
+    index, row, _ = example
+    features = pack([row], index, None, span3=True)[6]
+    assert features.shape == (3, 17)
+    assert features.dtype == np.float32
+    # Same uncommitted span, but only the first term overlaps the prefix.
+    np.testing.assert_array_equal(features[:, :6], [[1, 1, 0, 0, 0, 0]] * 3)
+    np.testing.assert_array_equal(features[:, 6:12].sum(1), [2, 0, 0])
+    np.testing.assert_array_equal(features[:, 12:], [[1, 0, 0, 0, 0]] * 3)
+    empty = encode_example(tokenizer, "", "我", ["wo"], index)
+    assert pack([empty], index, None, span3=True)[6].shape == (0, 17)
+    for n in range(1, 65):
+        bits = encode_span3([(n, n - 1, n)])[0]
+        assert bits[:6].sum() == min(n, 6)
+        assert bits[6:12].sum() == min(n - 1, 6)
+        assert bits[12:].sum() == min(n.bit_length() - 1, 5)

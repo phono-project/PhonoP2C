@@ -1,0 +1,5 @@
+defaults:
+  - term_router_span
+  - _self_
+
+span3: true

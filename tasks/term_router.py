@@ -165,7 +165,7 @@ def evaluate(task, data, index, stats, model, router, levels):
     for length, indices in groups.items():
         for start in range(0, len(indices), task.beam_batch):
             rows = [data[i] for i in indices[start : start + task.beam_batch]]
-            batch = pack(rows, index, stats)
+            batch = pack(rows, index, stats, span3=task.get("span3", False))
             logits = score(model, router, batch).cpu().numpy()
             bounds = np.cumsum([len(r["retrieval_terms"]) for r in rows])[:-1]
             labels = np.split(batch[-2], bounds)
@@ -215,7 +215,10 @@ def experiment(cfg, out, log):
     tok.load_character_pinyin_frequency(base / "frequency.json")
     model = load_frozen(Path(task.checkpoint), tok)
     span_only = task.stats_dir is None
-    router = RelevanceRouter(model.text_embed.embedding_dim, span_only=span_only)
+    span3 = task.get("span3", False)
+    if span3 and not span_only:
+        raise ValueError("Span3 requires stats_dir: null")
+    router = RelevanceRouter(model.text_embed.embedding_dim, span_only=span_only, span3=span3)
     log(
         {
             "router/parameters": sum(p.numel() for p in router.parameters()),
@@ -232,7 +235,7 @@ def experiment(cfg, out, log):
     loader = DataLoader(
         train,
         batch_size=None,
-        collate_fn=partial(pack, index=index, stats=stats),
+        collate_fn=partial(pack, index=index, stats=stats, span3=span3),
         num_workers=workers,
         multiprocessing_context="fork" if workers else None,
     )
@@ -318,7 +321,7 @@ def run_term_router(cfg):
         reports = experiment(cfg, out, log)
         if run is not None:
             columns, rows = router_comparison(reports)
-            run.log({"router/comparison": wandb.Table(columns=columns, data=rows)})
+            run.log({"general/comparison": wandb.Table(columns=columns, data=rows)})
     except BaseException:
         if run is not None:
             run.finish(exit_code=1)
