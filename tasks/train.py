@@ -38,6 +38,7 @@ from rich.progress import (
 from datasets_pipeline.loader import Training, Evaluation
 from datasets_pipeline.dataset import collate_terms, make_collate_fn, term_model_inputs
 from dicts_pipeline.term_retrieval import TermDictionary
+from model.frozen_router import FrozenSpan3
 from model.config import build_configs_from_dict, build_terms_config
 from model.convnext import ConvNeXtV2Block1d
 from model.model import PhonoP2CPreModel, PhonoP2CPostModel
@@ -204,11 +205,13 @@ class Trainer:
                 print(f"Terms model: {sum(p.numel() for p in self.terms_model.parameters()) / 1e6:.2f}M params")
             print(f"Total:      {total_params / 1e6:.2f}M params")
 
+        routing = cfg.task.get("frozen_router")
         # Float8 acceleration
         if cfg.system.ao_acceleration == 'float8':
             fp8_config = Float8LinearConfig(pad_inner_dim=True)
             self.pre_model = convert_to_float8_training(self.pre_model, module_filter_fn=module_filter_fn, config=fp8_config)
-            self.post_model = convert_to_float8_training(self.post_model, module_filter_fn=module_filter_fn, config=fp8_config)
+            if routing is None:
+                self.post_model = convert_to_float8_training(self.post_model, module_filter_fn=module_filter_fn, config=fp8_config)
             if self.terms_model is not None:
                 self.terms_model = convert_to_float8_training(
                     self.terms_model, module_filter_fn=module_filter_fn, config=fp8_config
@@ -218,7 +221,7 @@ class Trainer:
         # cut peak activation memory, letting a larger batchsize fill the ALUs.
         if cfg.system.get("gradient_checkpointing", False) and not self.distributed.is_distributed:
             self.pre_model.gradient_checkpointing = True
-            self.post_model.gradient_checkpointing = True
+            self.post_model.gradient_checkpointing = routing is None
             if self.terms_model is not None:
                 self.terms_model.gradient_checkpointing = True
         elif cfg.system.get("gradient_checkpointing", False) and self.is_main:
@@ -252,6 +255,13 @@ class Trainer:
             emb = load_file(os.path.join(load_from, "embeddings.safetensors"))
             self.train_wrapper.text_embed.load_state_dict({"weight": emb["text"]})
             self.train_wrapper.pinyin_embed.load_state_dict({"weight": emb["pinyin"]})
+        self.routing = None
+        if routing is not None:
+            if not load_from or self.terms_model is None or not self.pre_cfg.split_embeddings:
+                raise ValueError("Frozen routing requires a retrieval checkpoint with shared embeddings")
+            self.routing = FrozenSpan3(self.train_wrapper, routing, load_from)
+            if self.is_main:
+                print(f"Frozen Span3 threshold {self.routing.threshold}, training Pre and Terms only")
         self.model = self.train_wrapper
 
         # Compile the wrapped forward pass
@@ -346,6 +356,8 @@ class Trainer:
 
         # Collect all parameters from both models
         def get_optimizer_params(model, weight_decay):
+            if not any(p.requires_grad for p in model.parameters()):
+                return []
             decay = set()
             no_decay = set()
             whitelist_weight_modules = (torch.nn.Linear, torch.nn.Conv1d)
@@ -481,6 +493,8 @@ class Trainer:
                     "pinyin": self.train_wrapper.pinyin_embed.weight.detach().cpu(),
                 }, os.path.join(save_path, "embeddings.safetensors"))
 
+            if self.routing is not None:
+                self.routing.save(save_path)
             optim_path = os.path.join(save_path, "optim_state")
             os.makedirs(optim_path, exist_ok=True)
             state = {key:getattr(self.train_ds,key).tolist() for key in ("offsets","counts","observed")}
@@ -521,12 +535,21 @@ class Trainer:
         min_sl_full = full_lens.min().item()
         max_sl_full = full_lens.max().item()
 
+        frozen_hidden = None
+        if self.routing is not None:
+            before = batch["term_positions"].numel() - prefix_lens.numel()
+            frozen_hidden = self.routing.route(
+                batch, self.term_dictionary.lengths, flat_postfix, suffix_offsets, min_sl_suffix, max_sl_suffix
+            )
+            after = batch["term_positions"].numel() - prefix_lens.numel()
+            batch["route_counts"] = (before, after)
         forward_model = self.model if model is None else model
         out = forward_model(
             flat_prefix, prefix_offsets, flat_suffix, suffix_offsets,
             flat_postfix, flat_uncond_target, flat_target_ids, prefix_lens,
             min_sl_prefix, max_sl_prefix, min_sl_suffix, max_sl_suffix,
             min_sl_full, max_sl_full,
+            frozen_post_hidden=frozen_hidden,
             term_inputs=term_model_inputs(batch, self.device) if self.terms_model is not None else None,
         )
 
@@ -666,6 +689,15 @@ class Trainer:
                         )
                         for prefix, pinyin in zip(prefixes, pinyins)
                     ]
+                    if self.routing is not None:
+                        packed = dict(collate_terms(extra), retrieval_terms=extra)
+                        width = len(pinyins[0])
+                        self.routing.route(
+                            packed, self.extended_dictionary.lengths,
+                            torch.tensor(pinyins, device=self.device).flatten(),
+                            torch.arange(len(extra)+1, device=self.device) * width, width, width,
+                        )
+                        extra = packed["retrieval_terms"]
                     record(decode(extra), extra, self.extended_dictionary, predictions, "extended")
                 progress.update(beam_task, advance=len(chunk))
         progress.remove_task(beam_task)
@@ -673,6 +705,9 @@ class Trainer:
         progress.remove_task(val_task)
 
         model.train()
+        if self.routing is not None:
+            for module in self.routing.frozen:
+                module.eval()
 
         totals = torch.tensor(
             [
@@ -909,6 +944,13 @@ class Trainer:
 
                     self._record_mix(batch)
                     retrieval_stats = self._retrieval_metrics(batch, global_token_counts[0], global_step)
+                    if self.routing is not None:
+                        counts = torch.tensor(batch["route_counts"], device=self.device)
+                        if self.distributed.is_distributed:
+                            dist.all_reduce(counts)
+                        before, after = counts.tolist()
+                        if before:
+                            retrieval_stats["train/term_token_cut"] = 1 - after / before
                     if self.log_cfg.log_with_wandb and self.is_main:
                         log_data = {
                             "train/loss": scalar_loss,

@@ -1,0 +1,7 @@
+defaults:
+  - fine-tune
+  - _self_
+
+frozen_router:
+  checkpoint: ./checkpoints/slim-relevance-router-span3
+  target_cut: 0.6

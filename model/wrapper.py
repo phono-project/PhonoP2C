@@ -103,7 +103,7 @@ class PhonoP2CTrainWrapper(nn.Module):
     def forward(self, flat_prefix_ids, prefix_offsets, flat_suffix_ids, suffix_offsets,
                 flat_postfix_ids, flat_uncond_target, flat_target_ids, prefix_lens,
                 min_sl_prefix, max_sl_prefix, min_sl_suffix, max_sl_suffix,
-                min_sl_full, max_sl_full, term_inputs=None):
+                min_sl_full, max_sl_full, term_inputs=None, frozen_post_hidden=None):
         prefix = flat_prefix_ids if self.text_embed is None else self.text_embed(flat_prefix_ids)
         suffix = flat_suffix_ids if self.text_embed is None else self.text_embed(flat_suffix_ids)
         # Pass 1: unconditional decoder forward over the (padded) prefix.
@@ -121,10 +121,13 @@ class PhonoP2CTrainWrapper(nn.Module):
                 min_seqlen=min_sl_suffix, max_seqlen=max_sl_suffix,
             )
         else:
-            pinyin_kv = self.post_model(
-                self.pinyin_embed(flat_postfix_ids), input_offsets=suffix_offsets,
-                min_seqlen=min_sl_suffix, max_seqlen=max_sl_suffix,
-            )
+            if frozen_post_hidden is not None:
+                pinyin_kv = self.post_model.project_cross_kv(frozen_post_hidden)
+            else:
+                pinyin_kv = self.post_model(
+                    self.pinyin_embed(flat_postfix_ids), input_offsets=suffix_offsets,
+                    min_seqlen=min_sl_suffix, max_seqlen=max_sl_suffix,
+                )
             post_mask = self.post_model.logits_mask[flat_postfix_ids]
             if self.terms_model is not None:
                 term_memory = self._term_memory(term_inputs)

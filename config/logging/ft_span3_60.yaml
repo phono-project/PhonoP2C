@@ -1,0 +1,9 @@
+train:
+  log_with_wandb: true
+  project_name: PhonoP2C-v2
+  run_name: <Relevance-Span3-Clip60p-JointDecoder>Base-Beta-00-datasetV3-SlimTermEncoder
+  notes: One epoch from original Slim with frozen Span3, Post and shared embeddings. Train Pre and Terms with hard whole-word routing at the calibrated 60% cut.
+  checkpoint_dir: ./checkpoints/ft-span3-60-base-beta-00-datasetv3-slimtermencoder
+  histogram_interval: 10000
+  val_interval: 5000
+  save_interval: 1

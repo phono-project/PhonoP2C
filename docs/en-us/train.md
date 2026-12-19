@@ -92,3 +92,11 @@ The next 32 batches of the same permutation calibrate global token-weighted thre
 For the auxiliary feature ablation, substitute `task=term_router_span logging=slim_relevance_span` in the command above. Setting `stats_dir: null` skips the experience table and retains two floats. Divide the uncommitted character count by 4 and the number of hits sharing that start and uncommitted length after retrieval limits by 16. Count the hit itself, including duplicates, without clipping. The input shrinks from 208 to 194 dimensions. Train and calibrate each variant independently.
 
 Use `task=term_router_span3 logging=slim_relevance_span3` for Span3 with the Span2 training and evaluation settings. Uncommitted and committed lengths each use thresholds 1 through 6. Same-span counts use 2, 4, 8, 16 and 32. Each of the 17 bits indicates whether its threshold was reached. This variant omits abbreviation ratios and experience priors. The comparison with Span2 changes both the encoding and the availability of committed length.
+
+## Decoder fine-tuning with frozen Span3
+
+```sh
+pixi run --as-is python main.py task=ft_span3_60 model=small_selfkv3_slim_term_encoder dataset=pretrain_v3_eval1 logging=ft_span3_60
+```
+
+Start from the original Slim weights and the Span3 threshold calibrated for a 60% token cut. Only Pre and the term encoder train for one epoch. Post (BF16), both embedding tables and the router (FP32) stay frozen. Whole-word filtering preserves the dummy and original positions. Validation uses routed candidates and rescoring for the extended dictionary. The train/term_token_cut metric excludes dummy tokens and varies by batch. The router subdirectory of each checkpoint stores the router weights, calibration thresholds and source configuration. The active cut is recorded in configs/config.yaml. Loading the backbone alone does not enable filtering.

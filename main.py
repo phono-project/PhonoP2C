@@ -83,7 +83,8 @@ def main(cfg: DictConfig) -> None:
         if torch.cuda.is_available():
             torch.cuda.manual_seed(seed)
 
-    torch.set_float32_matmul_precision('high')
+    # Match the FP32 Span3 head used to calibrate the fixed threshold.
+    torch.set_float32_matmul_precision('highest' if cfg.task.get("frozen_router") else 'high')
     torch._dynamo.config.specialize_float = True
 
     # Currently, FX graph cache is not supported when using Nested Tensor.

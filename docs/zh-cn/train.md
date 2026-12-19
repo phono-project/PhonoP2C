@@ -92,3 +92,11 @@ pixi run --as-is python main.py task=term_router dataset=pretrain_v3_eval1 model
 辅助特征消融使用上面的命令，将任务和日志组换成 `task=term_router_span logging=slim_relevance_span`。此版本设置 `stats_dir: null`，不加载经验表。仅拼接两个浮点数，分别为未提交字数除以 4，以及召回截断后同起点、同未提交字数的命中数除以 16。计数包含自身，不去重，不裁剪。输入从 208 维降至 194 维。每个版本独立训练和标定阈值。
 
 Span3 使用 `task=term_router_span3 logging=slim_relevance_span3`，继承 Span2 的训练和评测参数。未提交字数和已提交字数（原词长减未提交字数）分别以 1 到 6 为阈值，同跨度命中数以 2、4、8、16、32 为阈值。达到阈值的位为 1，共 17 位。无简拼比例或经验表。与 Span2 对比时，编码方式和已提交长度同时发生变化。
+
+## 使用冻结的 Span3 微调解码器
+
+```sh
+pixi run --as-is python main.py task=ft_span3_60 model=small_selfkv3_slim_term_encoder dataset=pretrain_v3_eval1 logging=ft_span3_60
+```
+
+从原始 Slim 权重开始，载入 Span3 在训练池标定的 60% 档阈值。冻结 Router、Post、汉字及拼音 Embedding，仅训练 Pre 和 Term Encoder 一轮。冻结的 Post 使用 BF16，Router 使用 FP32。按词过滤后保留每条样本的 dummy 和原始位置，训练与验证均使用过滤后的候选，扩展词典单独打分。train/term_token_cut 只统计非 dummy 的 token。阈值固定，实际削减率随批次变化。检查点的 router 子目录保存路由权重、标定阈值和来源配置，configs/config.yaml 记录使用的档位。单独载入主模型不会自动启用过滤。
