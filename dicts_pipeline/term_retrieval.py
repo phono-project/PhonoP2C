@@ -51,7 +51,15 @@ class TermDictionary:
         self.groups = {}
         term_count = 0
         by_length = {}
-        for word, _, chars, phonetics in encoded_terms(directory, tokenizer):
+        exclusions = Path(directory) / "disabled_full.csv"
+        disabled = set()
+        if exclusions.exists():
+            with exclusions.open(encoding="utf-8-sig", newline="") as stream:
+                disabled = {(row["word"], row["pinyin"]) for row in csv.DictReader(stream)}
+        blocked = []
+        for word, reading, chars, phonetics in encoded_terms(directory, tokenizer):
+            if disabled and (word, reading) in disabled:
+                blocked.append(term_count)
             char_data, py_data, ids = by_length.setdefault(
                 len(word), (array("i"), array("i"), array("i"))
             )
@@ -63,6 +71,9 @@ class TermDictionary:
         self.lengths = np.empty(term_count, dtype=np.int32)
         if not term_count:
             raise ValueError("dict.csv contains no encodable terms")
+        self.disabled_full_count = len(blocked)
+        allowed_full = np.ones(term_count, dtype=bool)
+        allowed_full[blocked] = False
         first_letters = np.array(
             [ord(py[0]) if py else 0 for py in tokenizer.pinyin_tokens], dtype=np.int32
         )
@@ -73,6 +84,8 @@ class TermDictionary:
             signature = self._hash_rows(first_letters[py])
             full_signature = self._hash_rows(py)
             full_order = np.argsort(full_signature, kind="stable")
+            if blocked:
+                full_order = full_order[allowed_full[np.frombuffer(ids, dtype=np.int32)[full_order]]]
             order = np.argsort(signature, kind="stable")
             first_char_order = np.argsort(chars[:, 0], kind="stable")
             self.groups[width] = (

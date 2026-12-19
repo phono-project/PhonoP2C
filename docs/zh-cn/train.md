@@ -65,3 +65,16 @@ W&B 的 `train` 记录损失、学习率、梯度范数、每字召回数和召�
 训练产物应附带：解析配置与随机种子、源码提交、数据与划分标识、词表及读音频率哈希、checkpoint 哈希；部署产物另附导出／校准配置、工具版本与二进制构建信息。当前目录中的 YAML 不能替代历史记录。
 
 研究报告与跨项目实验已独立放在集合根目录 `research/`；此处仅维护 PhonoP2C 训练实现的说明。
+
+## 经验剪枝微调
+
+先运行 [经验统计](preprocess.md)，再从项目根目录生成新的词典并微调。
+
+```sh
+pixi run python main.py task=dict_empirical_prune dataset=pretrain_v3_eval1
+pixi run python main.py task=fine-tune model=small_selfkv3_slim_term_encoder dataset=pretrain_v3_eval1_empirical logging=ft_empirical_prune
+```
+
+生成器检查源词典哈希，要求输出目录不存在。普通全拼正确匹配至少 10 次且每字平均截断 NLL 不超过 0.01 的词和读音写入 disabled_full.csv。默认和扩展词典都要保留此文件和 dict.csv。索引在截断前排除这些普通全拼匹配，保留原 ID、简拼和跨边界匹配。
+
+fine-tune 使用 Slim 最终权重，task.weights_only=true 让优化器、调度器和采样从头开始。训练 1 轮，预热 500 步，学习率从峰值 4e-5 衰减至 4e-6。修改实验时请使用独立的日志和检查点目录。

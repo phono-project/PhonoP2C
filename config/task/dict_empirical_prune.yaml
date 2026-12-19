@@ -1,0 +1,5 @@
+task_type: dict_empirical_prune
+stats_dir: ${dataset.dataset_dir}/dict_experience
+output_dir: ${dataset.dataset_dir}/dict_empirical
+min_full_matches: 10
+max_full_mean_nll: 0.01

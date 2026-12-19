@@ -437,7 +437,7 @@ class Trainer:
             min_lr_ratio=cfg.task.min_learning_rate / cfg.task.max_learning_rate,
         )
 
-        resume = bool(load_from)
+        resume = load_from and not cfg.task.get("weights_only", False)
         if resume:
             optimizer_path = os.path.join(load_from, "optim_state", "optimizer.pt")
             if not os.path.isfile(optimizer_path):

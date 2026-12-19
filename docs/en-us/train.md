@@ -65,3 +65,16 @@ The checkpoint directory contains `validation.jsonl` with one record per validat
 Attach resolved configuration and seeds, source revision, data/split identity, vocabulary and pronunciation-frequency hashes, and checkpoint hashes to training artifacts. Deployment additionally requires export/calibration settings, tool versions and binary build provenance. Today's YAML cannot substitute for historical records.
 
 Cross-project research reports and experiments live under the collection root's `research/`; this document describes the PhonoP2C training implementation.
+
+## Fine-tuning with empirical pruning
+
+Run [dictionary experience statistics](preprocess.md) first. Then build the dictionary and fine-tune from the project root.
+
+```sh
+pixi run python main.py task=dict_empirical_prune dataset=pretrain_v3_eval1
+pixi run python main.py task=fine-tune model=small_selfkv3_slim_term_encoder dataset=pretrain_v3_eval1_empirical logging=ft_empirical_prune
+```
+
+The builder verifies the source dictionary hash and requires a new output directory. Keep disabled_full.csv alongside dict.csv in both the default and extended dictionaries. The index skips ordinary full-pinyin matches before truncation for word/reading pairs with at least 10 exact matches and mean capped NLL per matched character at most 0.01. Term IDs, abbreviated matching and boundary matching stay intact.
+
+With task.weights_only=true, fine-tuning loads the final Slim weights and starts fresh optimizer, scheduler and sampling states. The one-epoch schedule warms up for 500 steps and decays from 4e-5 to 4e-6. Use separate logging and checkpoint directories for new experiments.

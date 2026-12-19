@@ -12,6 +12,11 @@ def main(cfg: DictConfig) -> None:
 
         run_preprocess(cfg)
         return
+    if task_name == "dict_empirical_prune":
+        from dicts_pipeline.dict_prune import run_empirical_prune
+
+        run_empirical_prune(cfg)
+        return
     if task_name == "dict_prune":
         from dicts_pipeline.dict_prune import run_dict_prune
 

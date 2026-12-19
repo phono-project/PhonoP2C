@@ -1,0 +1,6 @@
+defaults:
+  - pretrain_v3_eval1
+  - _self_
+
+dict_dir: ${dataset.dataset_dir}/dict_empirical
+extended_dict_dir: ${dataset.dict_dir}/extended
