@@ -85,3 +85,20 @@ def test_span_only_features(example, tokenizer):
     assert pack([empty], index, None)[6].shape == (0, 2)
     one = dict(row, retrieval_terms=row["retrieval_terms"][:1])
     np.testing.assert_array_equal(pack([one], index, None)[6], [[2 / 4, 1 / 16]])
+
+
+def test_router_dashboard():
+    from unittest.mock import Mock
+    from tasks.term_router import log_router_loss, router_comparison
+
+    run = Mock()
+    log_router_loss(run, {"router/parameters": 72193})
+    log_router_loss(run, {"train/loss": 0.42, "train/step": 100, "train/lr": 0.002})
+    log_router_loss(run, {"general/top1": 0.76})
+    run.log.assert_called_once_with({"train/loss": 0.42}, step=100)
+    columns, rows = router_comparison(
+        {"general": {0.4: {"all": {"metrics": {"token_cut": 0.401}}, "bucket/rare": {}}}}
+    )
+    assert len(rows) == 1
+    assert rows[0][:3] == ["general", 0.4, 0.401]
+    assert rows[0][columns.index("term_retention")] is None

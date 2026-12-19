@@ -273,6 +273,23 @@ def experiment(cfg, out, log):
     return reports
 
 
+def log_router_loss(run, values):
+    # Use the optimizer step as the native x axis. Keep all diagnostics local.
+    if "train/loss" in values:
+        run.log({"train/loss": float(values["train/loss"])}, step=values["train/step"])
+
+
+def router_comparison(reports):
+    """One table for all operating points, without per-cut scalar histories."""
+    fields = ["token_cut", "positive_retention", "term_retention", "loss1_pp", "loss3_pp", "term_loss_pp"]
+    rows = []
+    for suite, report in reports.items():
+        for cut, groups in report.items():
+            metrics = groups["all"]["metrics"]
+            rows.append([suite, cut, *(metrics.get(key) for key in fields)])
+    return ["suite", "target_cut", *fields], rows
+
+
 def run_term_router(cfg):
     task, logging = cfg.task, cfg.logging.train
     if not task.cuts or not all(0 < c < 1 for c in task.cuts) or min(task.steps, task.calibration_steps) < 1:
@@ -291,20 +308,17 @@ def run_term_router(cfg):
 
         run = wandb.init(project=logging.project_name, name=logging.run_name, config=config)
         (out / "run_url.txt").write_text(run.url or "")
-        for suite in ("general", "retrieval", "generalization", "extended"):
-            run.define_metric(f"{suite}/*", step_metric=f"{suite}/target_cut")
 
     def log(values):
         print(values, flush=True)
         if run is not None:
-            run.log(values)
+            log_router_loss(run, values)
 
     try:
         reports = experiment(cfg, out, log)
         if run is not None:
-            for suite, report in reports.items():
-                for cut, groups in report.items():
-                    run.summary[f"{suite}_cut_{cut}"] = groups["all"]["metrics"]
+            columns, rows = router_comparison(reports)
+            run.log({"router/comparison": wandb.Table(columns=columns, data=rows)})
     except BaseException:
         if run is not None:
             run.finish(exit_code=1)
