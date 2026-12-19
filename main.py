@@ -17,6 +17,11 @@ def main(cfg: DictConfig) -> None:
 
         run_dict_prune(cfg.task)
         return
+    if task_name == "dict_experience":
+        from dicts_pipeline.dict_experience import run_dict_experience
+
+        run_dict_experience(cfg)
+        return
     if task_name == "dict_statistics":
         from dicts_pipeline.dict_statistics import run_dict_statistics
 

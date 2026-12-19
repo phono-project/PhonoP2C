@@ -1,0 +1,22 @@
+# @package _global_
+defaults:
+  - override /hydra/job_logging: disabled
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+task:
+  task_type: dict_experience
+  output_dir: ${dataset.dataset_dir}/dict_experience
+  checkpoint: ???
+  nll_cap: 10.0
+  batch_size: 1024
+  sampling:
+    num_samples: 1000000
+    part: 0
+    seed: 114514
+    epoch: 0
+  processing:
+    num_workers: 8
