@@ -89,19 +89,28 @@ def test_span_only_features(example, tokenizer):
 
 def test_router_dashboard():
     from unittest.mock import Mock
-    from tasks.term_router import log_router_loss, router_comparison
+    from tasks.term_router import define_router_curves, log_router_metrics, router_curve
 
     run = Mock()
-    log_router_loss(run, {"router/parameters": 72193})
-    log_router_loss(run, {"train/loss": 0.42, "train/step": 100, "train/lr": 0.002})
-    log_router_loss(run, {"general/top1": 0.76})
-    run.log.assert_called_once_with({"train/loss": 0.42}, step=100)
-    columns, rows = router_comparison(
-        {"general": {0.4: {"all": {"metrics": {"token_cut": 0.401}}, "bucket/rare": {}}}}
-    )
-    assert len(rows) == 1
-    assert rows[0][:3] == ["general", 0.4, 0.401]
-    assert rows[0][columns.index("term_retention")] is None
+    define_router_curves(run)
+    log_router_metrics(run, {"router/parameters": 72673})
+    run.log.assert_not_called()
+    train = {"train/loss": 0.42, "train/step": 100, "train/lr": 0.002, "train/positive_fraction": 0.2}
+    log_router_metrics(run, train)
+    run.log.assert_called_once_with(train, step=100)
+    report = {
+        "0.4": {"all": {"metrics": {"token_cut": 0.401}}, "bucket/rare": {}},
+        "0.0": {"all": {"metrics": {"token_cut": 0.0}}},
+    }
+    for suite in ("general", "retrieval", "generalization", "extended"):
+        axis = f"{suite}/target_cut"
+        run.define_metric.assert_any_call(f"{suite}/*", step_metric=axis)
+        points = list(router_curve(suite, report))
+        assert points == [{axis: 0.0, f"{suite}/token_cut": 0.0}, {axis: 0.4, f"{suite}/token_cut": 0.401}]
+        for point in points:
+            log_router_metrics(run, point)
+            run.log.assert_called_with(point)
+    assert run.log.call_count == 9
 
 
 def test_span3_thermometers(example, tokenizer):

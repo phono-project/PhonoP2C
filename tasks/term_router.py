@@ -247,8 +247,7 @@ def experiment(cfg, out, log):
     save_file(router.state_dict(), out / "router.safetensors")
     (out / "thresholds.json").write_text(json.dumps(levels, indent=2))
     print("thresholds", levels, flush=True)
-    reports = {}
-    for suite in ("retrieval", "generalization", "extended", "general"):
+    for suite in ROUTER_SUITES:
         path = base / "val" / suite
         if suite == "extended":
             path = base / "val/generalization"
@@ -264,33 +263,35 @@ def experiment(cfg, out, log):
             active, features = index, stats
         print("evaluating", suite, flush=True)
         report = evaluate(task, Evaluation(path, tok, active), active, features, model, router, levels)
-        reports[suite] = report
         (out / f"{suite}.json").write_text(json.dumps(report, indent=2))
-        for cut, groups in report.items():
-            log(
-                {
-                    f"{suite}/target_cut": cut,
-                    **{f"{suite}/{k}": v for k, v in groups["all"]["metrics"].items()},
-                }
-            )
-    return reports
+        for point in router_curve(suite, report):
+            log(point)
 
 
-def log_router_loss(run, values):
-    # Use the optimizer step as the native x axis. Keep all diagnostics local.
-    if "train/loss" in values:
-        run.log({"train/loss": float(values["train/loss"])}, step=values["train/step"])
+ROUTER_SUITES = ("retrieval", "generalization", "extended", "general")
 
 
-def router_comparison(reports):
-    """One table for all operating points, without per-cut scalar histories."""
-    fields = ["token_cut", "positive_retention", "term_retention", "loss1_pp", "loss3_pp", "term_loss_pp"]
-    rows = []
-    for suite, report in reports.items():
-        for cut, groups in report.items():
-            metrics = groups["all"]["metrics"]
-            rows.append([suite, cut, *(metrics.get(key) for key in fields)])
-    return ["suite", "target_cut", *fields], rows
+def router_curve(suite, report):
+    """Emit one point per budget, including the unfiltered baseline. Keep slices local."""
+    for cut, groups in sorted(report.items(), key=lambda item: float(item[0])):
+        yield {
+            f"{suite}/target_cut": float(cut),
+            **{f"{suite}/{k}": v for k, v in groups["all"]["metrics"].items()},
+        }
+
+
+def define_router_curves(run):
+    for suite in ROUTER_SUITES:
+        run.define_metric(f"{suite}/target_cut", hidden=True)
+        run.define_metric(f"{suite}/*", step_metric=f"{suite}/target_cut")
+
+
+def log_router_metrics(run, values):
+    # Parameter counts stay in the local log. Never expand cuts into summary keys.
+    if "train/step" in values:
+        run.log({k: float(v) for k, v in values.items() if k.startswith("train/")}, step=values["train/step"])
+    elif any(f"{suite}/target_cut" in values for suite in ROUTER_SUITES):
+        run.log(values)
 
 
 def run_term_router(cfg):
@@ -311,17 +312,15 @@ def run_term_router(cfg):
 
         run = wandb.init(project=logging.project_name, name=logging.run_name, config=config)
         (out / "run_url.txt").write_text(run.url or "")
+        define_router_curves(run)
 
     def log(values):
         print(values, flush=True)
         if run is not None:
-            log_router_loss(run, values)
+            log_router_metrics(run, values)
 
     try:
-        reports = experiment(cfg, out, log)
-        if run is not None:
-            columns, rows = router_comparison(reports)
-            run.log({"general/comparison": wandb.Table(columns=columns, data=rows)})
+        experiment(cfg, out, log)
     except BaseException:
         if run is not None:
             run.finish(exit_code=1)
