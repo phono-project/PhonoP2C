@@ -1,0 +1,5 @@
+train:
+  log_with_wandb: true
+  project_name: PhonoP2C-v2
+  run_name: <RelevanceRouter>Base-Beta-00-datasetV3-SlimTermEncoder
+  checkpoint_dir: ./checkpoints/slim-relevance-router

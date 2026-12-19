@@ -527,50 +527,41 @@ class PhonoP2CPostModel(PreTrainedModel):
                     hidden = self._checkpoint_encoder_layer(*args)
         return hidden[rows, local_columns] if is_padded else hidden
 
-    def forward(self, input_ids, input_offsets=None, min_seqlen=None, max_seqlen=None,
-                dummy_indices=None, position_ids=None):
-        """Encode a pinyin sequence; return hidden states and the logits mask.
-
-        NJT path: returns (hidden [total_tokens, model_dim], mask [total_tokens, proj_size]).
-        Batched path: returns (hidden [B, S, model_dim], mask [B, S, proj_size]).
-        """
+    def encode_hidden(self, input_ids, input_offsets=None, min_seqlen=None, max_seqlen=None,
+                      position_ids=None):
+        """Final contextual states before projecting cross-attention memory."""
         embedded = self.embed(input_ids) if self.embed is not None else self.input_proj(input_ids)
         if input_offsets is not None:
-            flat_ids = input_ids
             hidden = self._forward_jagged(embedded, input_offsets, min_seqlen, max_seqlen, position_ids)
-            hidden = self.final_norm(hidden)
-            if self.embed is None:
-                return self.project_cross_kv(hidden, dummy_indices)
-            if self.sparse_logits:
-                return (hidden, self.logits_candidate_ids[flat_ids],
-                        self.logits_candidate_mask[flat_ids])
-            return hidden, self.logits_mask[flat_ids]
+            return self.final_norm(hidden)
 
-        else:
-            hidden = embedded
+        hidden = embedded
 
-            for layer in self.layers:
-                if isinstance(layer, ConvNeXtV2Block1d):
-                    hidden = layer(hidden)
-                    continue
-                residual = hidden
-                hidden = layer["norm1"](hidden)
-                hidden, _ = layer["mhsa"](hidden, is_causal=False)
-                hidden = hidden + residual
+        for layer in self.layers:
+            if isinstance(layer, ConvNeXtV2Block1d):
+                hidden = layer(hidden)
+                continue
+            residual = hidden
+            hidden = layer["norm1"](hidden)
+            hidden, _ = layer["mhsa"](hidden, is_causal=False)
+            hidden = hidden + residual
 
-                residual = hidden
-                hidden = layer["norm2"](hidden)
-                hidden = layer["ffn"](hidden)
-                hidden = hidden + residual
+            residual = hidden
+            hidden = layer["norm2"](hidden)
+            hidden = layer["ffn"](hidden)
+            hidden = hidden + residual
 
-            hidden = self.final_norm(hidden)
-            if self.embed is None:
-                return self.project_cross_kv(hidden, dummy_indices)
-            if self.sparse_logits:
-                return (hidden, self.logits_candidate_ids[input_ids],
-                        self.logits_candidate_mask[input_ids])
-            return hidden, self.logits_mask[input_ids]
+        return self.final_norm(hidden)
 
+    def forward(self, input_ids, input_offsets=None, min_seqlen=None, max_seqlen=None,
+                dummy_indices=None, position_ids=None):
+        hidden = self.encode_hidden(input_ids, input_offsets, min_seqlen, max_seqlen, position_ids)
+        if self.embed is None:
+            return self.project_cross_kv(hidden, dummy_indices)
+        if self.sparse_logits:
+            return (hidden, self.logits_candidate_ids[input_ids],
+                    self.logits_candidate_mask[input_ids])
+        return hidden, self.logits_mask[input_ids]
 
     def project_cross_kv(self, hidden, dummy_indices=None):
         heads = self.config.cross_kv_heads

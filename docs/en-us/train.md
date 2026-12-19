@@ -78,3 +78,13 @@ pixi run python main.py task=fine-tune model=small_selfkv3_slim_term_encoder dat
 The builder verifies the source dictionary hash and requires a new output directory. Keep disabled_full.csv alongside dict.csv in both the default and extended dictionaries. The index skips ordinary full-pinyin matches before truncation for word/reading pairs with at least 10 exact matches and mean capped NLL per matched character at most 0.01. Term IDs, abbreviated matching and boundary matching stay intact.
 
 With task.weights_only=true, fine-tuning loads the final Slim weights and starts fresh optimizer, scheduler and sampling states. The one-epoch schedule warms up for 500 steps and decays from 4e-5 to 4e-6. Use separate logging and checkpoint directories for new experiments.
+
+## Term routing with frozen Slim weights
+
+```sh
+pixi run --as-is python main.py task=term_router dataset=pretrain_v3_eval1 model=small_selfkv3_slim_term_encoder logging=slim_relevance system.num_workers=8
+```
+
+Use the original Slim checkpoint, original dictionary and training-only dict_experience_10m. Only the router projections and relevance classifier receive gradients. Positive hits match the complete uncommitted target span. Features use Post states, shared character embeddings, match counts, a seen flag and capped NLL per character. The extended dictionary must append entries to the original. New entries have zero prior features.
+
+The next 32 batches of the same permutation calibrate global token-weighted thresholds. Keep whole words scoring at least the threshold. Beam 3 validation pairs each operating point with unfiltered retrieval on the same batches. token_cut excludes dummy tokens. positive_retention counts all originally correct hits and term_retention covers originally recalled annotated terms. loss1_pp and term_loss_pp measure baseline accuracy minus routed accuracy in percentage points. The checkpoint directory stores router weights, thresholds and grouped counts. Evaluation repeats Post computation and does not measure deployment latency.

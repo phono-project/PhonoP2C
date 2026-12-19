@@ -1,0 +1,71 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from datasets_pipeline.dataset import encode_example
+from dicts_pipeline.term_retrieval import TermDictionary
+from model.term_router import RelevanceRouter, pack, score, thresholds
+from tasks.term_router import measure, metrics
+
+
+@pytest.fixture()
+def example(tmp_path, tokenizer):
+    (tmp_path / "dict.csv").write_text(
+        "word,pinyin\n中国人民,zhong guo ren min\n人民,ren min\n人名,ren ming\n仁民,ren min\n"
+    )
+    index = TermDictionary(
+        tmp_path,
+        tokenizer,
+        max_terms=64,
+        max_sequence_length=256,
+        order="length_desc",
+        abbreviation_max_word_length=3,
+    )
+    row = encode_example(tokenizer, "中国", "人民", ["ren", "min"], index)
+    row["meta"] = dict(start=-2, end=2)
+    return index, row, np.zeros((index.size, 3), np.float32)
+
+
+def test_references_only_affect_labels(example, tokenizer):
+    index, row, stats = example
+    empty = encode_example(tokenizer, "", "我", ["wo"], index)
+    batch = pack([empty, row], index, stats)
+    assert batch[-2].tolist() == [1, 1, 0]
+    assert batch[2].tolist() == [1, 2] * 3
+    np.testing.assert_allclose(batch[5], [1 / 3, 2 / 3] * 3)
+    other = pack([empty, dict(row, target_ids=tokenizer.encode_chinese("仁民"))], index, stats)
+    for a, b in zip(batch[:-2], other[:-2]):
+        np.testing.assert_array_equal(a, b)
+    assert other[-2].tolist() == [0, 0, 1]
+    assert pack([empty], index, stats)[6].shape == (0, 16)
+
+
+def test_router_gradients(example):
+    index, row, stats = example
+    model = SimpleNamespace(
+        text_embed=torch.nn.Embedding(20000, 16),
+        pinyin_embed=torch.nn.Embedding(2000, 16),
+        post_model=SimpleNamespace(encode_hidden=lambda x, *args: x),
+    )
+    router = RelevanceRouter(16)
+    logits = score(model, router, pack([row], index, stats))
+    assert logits.shape == (3,)
+    logits.sum().backward()
+    assert all(p.grad is not None for p in router.parameters())
+    assert model.text_embed.weight.grad is model.pinyin_embed.weight.grad is None
+
+
+def test_token_threshold_and_paired_metrics(example):
+    index, row, stats = example
+    levels = thresholds(np.array([2.0, -1.0, 0.0]), np.array([8, 1, 1]), [0.5])
+    assert levels == {0.5: 2.0}
+    y = row["target_ids"]
+    c = measure(row, [[0, 0], y], [y], np.array([False, True, False]), pack([row], index, stats)[-2], index)
+    result = metrics(c)
+    assert result["positive_retention"] == 0.5
+    assert result["term_retention"] == 0
+    assert result["token_cut"] == pytest.approx(2 / 3)
+    assert result["term_loss_pp"] == result["loss1_pp"] == 100
+    assert result["loss3_pp"] == 0

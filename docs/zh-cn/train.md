@@ -78,3 +78,13 @@ pixi run python main.py task=fine-tune model=small_selfkv3_slim_term_encoder dat
 生成器检查源词典哈希，要求输出目录不存在。普通全拼正确匹配至少 10 次且每字平均截断 NLL 不超过 0.01 的词和读音写入 disabled_full.csv。默认和扩展词典都要保留此文件和 dict.csv。索引在截断前排除这些普通全拼匹配，保留原 ID、简拼和跨边界匹配。
 
 fine-tune 使用 Slim 最终权重，task.weights_only=true 让优化器、调度器和采样从头开始。训练 1 轮，预热 500 步，学习率从峰值 4e-5 衰减至 4e-6。修改实验时请使用独立的日志和检查点目录。
+
+## 冻结 Slim 的逐词路由
+
+```sh
+pixi run --as-is python main.py task=term_router dataset=pretrain_v3_eval1 model=small_selfkv3_slim_term_encoder logging=slim_relevance system.num_workers=8
+```
+
+使用原始 Slim 检查点、原词典和 train 上的 dict_experience_10m。只优化 Router 的投影和相关性分类器。正例要求未提交的完整词段与目标相同。拼音特征来自 Post，字特征来自共享嵌入，统计特征包含匹配次数、是否有匹配和每字截断 NLL。扩展词典必须在原词典末尾追加，新词的统计特征为零。
+
+训练后用同一轮接下来的 32 批按实际词长标定全局分数阈值。每个阈值保留分数大于等于阈值的整词。对 val 各集在同一批上重跑原始召回及各档 Beam 3。token_cut 不计 dummy。positive_retention 以所有原本正确的候选为分母，term_retention 只看原本已召回的标注词，loss1_pp 和 term_loss_pp 为基线减路由后的准确率百分点。检查点目录保存路由权重、阈值和各分组计数。评测重复执行 Post，不能据此推算部署延迟。

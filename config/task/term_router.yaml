@@ -1,0 +1,12 @@
+task_type: term_router
+checkpoint: ./checkpoints/base-beta-00-datasetv3-slimtermencoder/final_model
+stats_dir: ${dataset.dataset_dir}/dict_experience_10m
+seed: 114514
+batch_size: 1024
+steps: 4096
+calibration_steps: 32
+learning_rate: 0.002
+positive_weight: 4.0
+cuts: [0.2, 0.4, 0.6, 0.8]
+beam_batch: 256
+eval_limit: null

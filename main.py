@@ -7,6 +7,11 @@ from omegaconf import DictConfig
 @hydra.main(version_base=None, config_path="config", config_name="config")
 def main(cfg: DictConfig) -> None:
     task_name = cfg.task.get("task_type", "train")
+    if task_name == "term_router":
+        from tasks.term_router import run_term_router
+
+        run_term_router(cfg)
+        return
     if task_name == "preprocess":
         from datasets_pipeline.preprocessor import run_preprocess
 
