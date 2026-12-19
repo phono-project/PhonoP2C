@@ -1,0 +1,9 @@
+train:
+  log_with_wandb: true
+  project_name: PhonoP2C-v2
+  run_name: Base-Beta-01-datasetV3-SlimTermEncoder-RVQ24bit
+  notes: Slim from scratch. Independent 64-channel K and V, each with eight 8-entry residual codebooks before cross RoPE. EMA updates and straight-through gradients.
+  checkpoint_dir: ./checkpoints/base-beta-01-datasetv3-slimtermencoder-rvq24bit
+  histogram_interval: 10000
+  val_interval: 5000
+  save_interval: 1

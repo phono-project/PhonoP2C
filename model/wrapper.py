@@ -30,6 +30,7 @@ class TrainOutput(NamedTuple):
     unconditional_loss: torch.Tensor | None
     conditional_loss: torch.Tensor
     conditional_logits: torch.Tensor
+    rvq_loss: torch.Tensor | None = None
 
 
 class PhonoP2CTrainWrapper(nn.Module):
@@ -72,20 +73,30 @@ class PhonoP2CTrainWrapper(nn.Module):
     def _encode_words(self, features, words, max_word, chunks):
         # Keep the variable-length loop outside Dynamo. The encoder itself
         # is compiled once for dynamic chunk sizes.
-        parts = [self.terms_model(features[start:end], words[i:j+1] - start, 1, max_word)
+        parts = [self.terms_model(features[start:end], words[i:j+1] - start, 1, max_word, defer_rvq=True)
                  for i, j, start, end in chunks]
         return tuple(tuple(torch.cat(items, dim=0) for items in zip(*slot)) for slot in zip(*parts))
 
     def _term_memory(self, term_inputs):
+        return self._term_memory_with_loss(term_inputs)[0]
+
+    def _term_memory_with_loss(self, term_inputs):
         chars, pinyin, positions, samples, words, min_sample, max_sample, max_word, chunks = term_inputs
         dummy_indices = samples[:-1]
         features = torch.cat((self.text_embed(chars), self.pinyin_embed(pinyin)), dim=-1)
         features = features.index_fill(0, dummy_indices, 0)
         projected = self._encode_words(features, words, max_word, chunks)
-        kv = tuple((k.index_fill(0, dummy_indices, 0), v.index_fill(0, dummy_indices, 0))
-                   for k, v in projected)
+        # Update EMA once per complete batch, after reassembling the word chunks.
+        aux = None
+        if self.terms_model.rvq is not None:
+            ((k, v),) = projected
+            quantized, aux = self.terms_model.rvq(k, v, dummy_indices)
+            kv = (quantized,)
+        else:
+            kv = tuple((k.index_fill(0, dummy_indices, 0), v.index_fill(0, dummy_indices, 0))
+                       for k, v in projected)
         # Word-local RoPE above. Cross attention sees the original sample coordinates.
-        return TermMemory(kv, positions, samples, min_sample, max_sample)
+        return TermMemory(kv, positions, samples, min_sample, max_sample), aux
 
     def prepare_decode(self, pinyin, term_inputs):
         pinyin_kv = self.post_model(self.pinyin_embed(pinyin))
@@ -114,6 +125,7 @@ class PhonoP2CTrainWrapper(nn.Module):
 
         pinyin_kv = None
         term_memory = None
+        rvq_loss = None
         post_hidden = None
         if self.text_embed is None:
             post_hidden, post_mask = self.post_model(
@@ -130,7 +142,7 @@ class PhonoP2CTrainWrapper(nn.Module):
                 )
             post_mask = self.post_model.logits_mask[flat_postfix_ids]
             if self.terms_model is not None:
-                term_memory = self._term_memory(term_inputs)
+                term_memory, rvq_loss = self._term_memory_with_loss(term_inputs)
 
         logits_cond, _ = self.pre_model(
             suffix, offsets=suffix_offsets,
@@ -155,4 +167,6 @@ class PhonoP2CTrainWrapper(nn.Module):
         loss = loss_cond if loss_uncond is None else \
             self.unconditional_loss_lambda * loss_uncond + loss_cond
 
-        return TrainOutput(loss, loss_uncond, loss_cond, flat_cond)
+        if rvq_loss is not None:
+            loss = loss + rvq_loss
+        return TrainOutput(loss, loss_uncond, loss_cond, flat_cond, rvq_loss)

@@ -43,6 +43,7 @@ from model.config import PreModelConfig, PostModelConfig
 from model.attn import MHSALayer, MHCALayer
 from model.convnext import ConvNeXtV2Block1d
 from model.ffn import SwiGLU
+from model.rvq import TermRVQ
 from model.moe import MoE_EC_FFN
 from model.utils import (
     make_local_position_ids,
@@ -418,6 +419,7 @@ class PhonoP2CPostModel(PreTrainedModel):
             nn.Linear(dim, 2 * config.cross_kv_dim, bias=False)
             for _ in range(config.cross_kv_slots)
         )
+        self.rvq = TermRVQ(config.cross_kv_dim, **config.rvq) if config.rvq is not None else None
         self.use_moe = config.use_moe_ffn
         self.max_seqlen = config.max_seqlen
         self.gradient_checkpointing = False
@@ -554,23 +556,25 @@ class PhonoP2CPostModel(PreTrainedModel):
         return self.final_norm(hidden)
 
     def forward(self, input_ids, input_offsets=None, min_seqlen=None, max_seqlen=None,
-                dummy_indices=None, position_ids=None):
+                dummy_indices=None, position_ids=None, defer_rvq=False):
         hidden = self.encode_hidden(input_ids, input_offsets, min_seqlen, max_seqlen, position_ids)
         if self.embed is None:
-            return self.project_cross_kv(hidden, dummy_indices)
+            return self.project_cross_kv(hidden, dummy_indices, defer_rvq)
         if self.sparse_logits:
             return (hidden, self.logits_candidate_ids[input_ids],
                     self.logits_candidate_mask[input_ids])
         return hidden, self.logits_mask[input_ids]
 
-    def project_cross_kv(self, hidden, dummy_indices=None):
+    def project_cross_kv(self, hidden, dummy_indices=None, defer_rvq=False):
         heads = self.config.cross_kv_heads
         shape = (heads, self.config.cross_kv_dim // heads)
         result = []
         for projector in self.cross_kv_proj:
             projected = projector(hidden)
-            if dummy_indices is not None:
-                projected = projected.index_fill(0, dummy_indices, 0)
             k, v = projected.chunk(2, dim=-1)
+            if self.rvq is not None and not defer_rvq:
+                (k, v), _ = self.rvq(k, v, dummy_indices)
+            elif dummy_indices is not None:
+                k, v = (t.index_fill(0, dummy_indices, 0) for t in (k, v))
             result.append((k.unflatten(-1, shape).contiguous(), v.unflatten(-1, shape).contiguous()))
         return tuple(result)

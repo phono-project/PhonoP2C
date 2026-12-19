@@ -1,0 +1,9 @@
+defaults:
+  - small_selfkv3_slim_term_encoder
+  - _self_
+
+terms_model:
+  rvq:
+    codebook_sizes: [8, 8, 8, 8, 8, 8, 8, 8]
+    decay: 0.98
+    commitment_weight: 0.01

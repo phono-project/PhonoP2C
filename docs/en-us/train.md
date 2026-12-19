@@ -100,3 +100,11 @@ pixi run --as-is python main.py task=ft_span3_60 model=small_selfkv3_slim_term_e
 ```
 
 Start from the original Slim weights and the Span3 threshold calibrated for a 60% token cut. Only Pre and the term encoder train for one epoch. Post (BF16), both embedding tables and the router (FP32) stay frozen. Whole-word filtering preserves the dummy and original positions. Validation uses routed candidates and rescoring for the extended dictionary. The train/term_token_cut metric excludes dummy tokens and varies by batch. The router subdirectory of each checkpoint stores the router weights, calibration thresholds and source configuration. The active cut is recorded in configs/config.yaml. Loading the backbone alone does not enable filtering.
+
+## Independent residual quantizers for Slim term keys and values
+
+```sh
+pixi run --as-is python main.py task=train model=small_selfkv3_slim_term_encoder_rvq24 dataset=pretrain_v3_eval1 logging=base_beta01_datasetv3_slimtermencoder_rvq24bit
+```
+
+Train from scratch with the Slim data, retrieval and schedule. Before cross-attention RoPE, each real token has independent 64-dimensional key and value quantizers with eight stages of eight entries each. Pack indices low bits first into three bytes per side, six bytes per token. Training and beam validation consume reconstructed vectors. Dummies contribute neither statistics nor loss. Initialize by clustering successive residuals on the first real batch and update EMA with decay 0.98 once per reassembled training batch. Apply one straight-through gradient per cascade. Add 0.01 times the average of the two reconstruction MSEs to the objective. W&B logs weighted rvq_loss and the geometric mean of normalized stage perplexities per side. The terms_model checkpoint includes the EMA state. Inference only needs the codewords and indices. Training does not export a full dictionary.

@@ -155,12 +155,16 @@ class PostModelConfig(PretrainedConfig):
         cross_kv_slots: int = 0,
         cross_kv_heads: int = 4,
         cross_kv_dim: int = 256,
+        rvq: dict | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.model_dim = model_dim
         self.attn_dim = attn_dim
         self.input_dim = input_dim
+        self.rvq = rvq
+        if rvq is not None and (cross_kv_slots != 1 or input_dim is None):
+            raise ValueError("Term RVQ requires one projected K/V slot")
         self.cross_kv_slots = cross_kv_slots
         self.cross_kv_heads = cross_kv_heads
         self.cross_kv_dim = cross_kv_dim
@@ -267,6 +271,7 @@ def build_terms_config(model_config, pre_cfg):
         ffn_common_dim=spec.get("ffn_common_dim", 1536),
         vocab_size=1,
         proj_size=1,
+        rvq=spec.get("rvq"),
         cross_kv_slots=len(pre_cfg.term_kv_layers),
         cross_kv_heads=pre_cfg.term_mhca_heads,
         cross_kv_dim=pre_cfg.term_mhca_attn_dim,

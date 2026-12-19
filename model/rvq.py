@@ -1,0 +1,152 @@
+"""Residual vector quantization of term keys and values before cross-attention RoPE."""
+
+import math
+
+import torch
+import torch.distributed as dist
+from torch import nn
+
+
+def nearest(x, centers):
+    # Squared Euclidean distance without the constant ||x||^2.
+    return (centers.square().sum(1) - 2 * (x @ centers.T)).argmin(1)
+
+
+class ResidualQuantizer(nn.Module):
+    """One independent stack of residual codebooks. EMA buffers never enter the optimizer."""
+
+    def __init__(self, width, codebook_sizes, decay, commitment_weight):
+        super().__init__()
+        if not codebook_sizes or any(type(k) is not int or k < 2 or k & (k - 1) for k in codebook_sizes):
+            raise ValueError("RVQ requires power-of-two codebook sizes >= 2")
+        if not 0 <= decay < 1 or not 0 < commitment_weight < math.inf:
+            raise ValueError("Invalid RVQ decay or commitment weight")
+        self.sizes = tuple(codebook_sizes)
+        self.decay = decay
+        self.commitment_weight = commitment_weight
+        self.bits = sum(k.bit_length() - 1 for k in self.sizes)
+        self.register_buffer("centers", torch.zeros(sum(self.sizes), width))
+        self.register_buffer("ema_sum", torch.zeros_like(self.centers))
+        self.register_buffer("ema_count", torch.zeros(sum(self.sizes)))
+        self.register_buffer("initialized", torch.tensor(False))
+
+    @torch.no_grad()
+    def _initialize(self, x, distributed):
+        # Seed each successive codebook on the residual of a small real-token sample.
+        if distributed:
+            rank = dist.get_rank()
+            owner = x.new_tensor(rank if len(x) else dist.get_world_size(), dtype=torch.long)
+            dist.all_reduce(owner, op=dist.ReduceOp.MIN)
+            src = int(owner)
+            if src == dist.get_world_size():
+                return
+        if not distributed or rank == src:
+            if not len(x):
+                return
+            residual = x[torch.linspace(0, len(x) - 1, min(len(x), 4096), device=x.device).long()]
+            for book in self.centers.split(self.sizes):
+                book.copy_(
+                    residual[
+                        torch.randperm(len(residual), device=x.device)[
+                            torch.arange(len(book), device=x.device) % len(residual)
+                        ]
+                    ]
+                )
+                for _ in range(5):
+                    ids = nearest(residual, book)
+                    mask = (ids[:, None] == torch.arange(len(book), device=x.device)).float()
+                    n = mask.sum(0)[:, None]
+                    book.copy_(torch.where(n > 0, (mask.T @ residual) / n.clamp_min(1), book))
+                residual = residual - book[ids]
+        if distributed:
+            dist.broadcast(self.centers, src)
+        self.initialized.fill_(True)
+
+    @torch.no_grad()
+    def _quantize(self, x, update):
+        distributed = update and dist.is_initialized()
+        if update and not self.initialized:
+            self._initialize(x, distributed)
+        residual = x
+        codes, totals = [], []
+        for book in self.centers.split(self.sizes):
+            ids = nearest(residual, book)
+            codes.append(ids)
+            if update:
+                membership = (ids[:, None] == torch.arange(len(book), device=x.device)).float()
+                totals.append(torch.cat((membership.sum(0)[:, None], membership.T @ residual), 1))
+            residual = residual - book[ids]
+        indices = torch.stack(codes, dim=1)
+        reconstruction = self.decode(indices)
+        if update:
+            stats = torch.cat(totals)
+            if distributed:
+                dist.all_reduce(stats)
+            if len(x) or distributed:
+                self.ema_count.lerp_(stats[:, 0], 1 - self.decay)
+                self.ema_sum.lerp_(stats[:, 1:], 1 - self.decay)
+                means = self.ema_sum / self.ema_count[:, None].clamp_min(1e-8)
+                self.centers.copy_(torch.where(self.ema_count[:, None] > 1e-8, means, self.centers))
+        return indices, reconstruction
+
+    @torch.no_grad()
+    def encode(self, vectors):
+        with torch.autocast(vectors.device.type, enabled=False):
+            return self._quantize(vectors.float(), False)[0]
+
+    def decode(self, indices):
+        return sum(
+            book[ids.long()]
+            for book, ids in zip(self.centers.split(self.sizes), indices.unbind(-1), strict=True)
+        )
+
+    def pack_codes(self, indices):
+        """Low bits first, with each token starting on a byte boundary."""
+        if self.bits != 24 or self.sizes != (8,) * 8 or indices.shape[-1] != 8:
+            raise ValueError("Expected eight 3-bit codes")
+        shifts = 3 * torch.arange(8, device=indices.device)
+        value = (indices.long() << shifts).sum(-1)
+        return (value[..., None] >> (8 * torch.arange(3, device=indices.device))).to(torch.uint8)
+
+    def unpack_codes(self, data):
+        if self.sizes != (8,) * 8 or data.shape[-1] != 3 or data.dtype != torch.uint8:
+            raise ValueError("Expected three bytes per token")
+        value = (data.long() << (8 * torch.arange(3, device=data.device))).sum(-1)
+        return (value[..., None] >> (3 * torch.arange(8, device=data.device))) & 7
+
+    def utilization(self):
+        # Geometric mean of stage perplexities relative to their capacities.
+        entropies = []
+        for counts in self.ema_count.split(self.sizes):
+            p = counts / counts.sum().clamp_min(1e-8)
+            entropies.append(-(p * p.clamp_min(1e-8).log()).sum() - math.log(len(p)))
+        return torch.stack(entropies).mean().exp()
+
+    @torch.compiler.disable
+    def forward(self, vectors, dummy_indices=None):
+        with torch.autocast(vectors.device.type, enabled=False):
+            real = torch.ones(len(vectors), device=vectors.device, dtype=torch.bool)
+            if dummy_indices is not None:
+                real[dummy_indices] = False
+            x = vectors[real].float()
+            _, q = self._quantize(x.detach(), self.training and torch.is_grad_enabled())
+            # One STE for the whole cascade, independent of the number of stages.
+            y = q + (x - x.detach())
+            result = torch.zeros_like(vectors)
+            result[real] = y.to(vectors.dtype)
+            mse = (x - q).square().sum() / max(1, x.numel())
+            return result, self.commitment_weight * mse
+
+
+class TermRVQ(nn.Module):
+    """Separate K and V codebooks and EMA statistics, each spanning all heads."""
+
+    def __init__(self, width, **config):
+        super().__init__()
+        self.key = ResidualQuantizer(width, **config)
+        self.value = ResidualQuantizer(width, **config)
+
+    def forward(self, k, v, dummy_indices=None):
+        qk, k_loss = self.key(k.reshape(-1, self.key.centers.shape[1]), dummy_indices)
+        qv, v_loss = self.value(v.reshape(-1, self.value.centers.shape[1]), dummy_indices)
+        return (qk.view_as(k), qv.view_as(v)), (k_loss + v_loss) * 0.5

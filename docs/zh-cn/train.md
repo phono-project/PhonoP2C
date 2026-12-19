@@ -100,3 +100,11 @@ pixi run --as-is python main.py task=ft_span3_60 model=small_selfkv3_slim_term_e
 ```
 
 从原始 Slim 权重开始，载入 Span3 在训练池标定的 60% 档阈值。冻结 Router、Post、汉字及拼音 Embedding，仅训练 Pre 和 Term Encoder 一轮。冻结的 Post 使用 BF16，Router 使用 FP32。按词过滤后保留每条样本的 dummy 和原始位置，训练与验证均使用过滤后的候选，扩展词典单独打分。train/term_token_cut 只统计非 dummy 的 token。阈值固定，实际削减率随批次变化。检查点的 router 子目录保存路由权重、标定阈值和来源配置，configs/config.yaml 记录使用的档位。单独载入主模型不会自动启用过滤。
+
+## Slim Term Encoder 独立 K/V 残差向量量化
+
+```sh
+pixi run --as-is python main.py task=train model=small_selfkv3_slim_term_encoder_rvq24 dataset=pretrain_v3_eval1 logging=base_beta01_datasetv3_slimtermencoder_rvq24bit
+```
+
+从头训练，使用原始 Slim 的数据、召回和调度。Term Encoder 投影后、跨注意力 RoPE 前，每个真实 token 的 64 维 K 和 64 维 V 各用独立的 8 级码本，每级 8 个码字。每侧的 8 个索引按低位优先打包成 3 字节，两侧共 6 字节。训练和 Beam 验证使用量化重建向量。dummy 不参与统计或损失。训练时在拼回所有分块后更新一次码本，首批用残差聚类初始化，随后按 0.98 的衰减率更新 EMA。梯度通过整条量化链使用一次直通估计。两侧重建均方误差的均值乘 0.01 计入总损失。W&B 的 rvq_loss 已加权，rvq_k_utilization 和 rvq_v_utilization 是各级归一化困惑度的几何平均。完整训练状态随 terms_model 保存。推理只需要码字和索引，无需 EMA 计数与累积和。训练任务不导出整本词典。

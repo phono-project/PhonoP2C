@@ -288,6 +288,10 @@ class Trainer:
         if self.is_main:
             os.makedirs(self.checkpoint_dir, exist_ok=True)
         self.distributed.barrier()
+        if self.terms_model is not None and self.terms_model.rvq is not None:
+            self.terms_model.train()
+            if self.is_main:
+                print(f"Term RVQ: {self.terms_model.rvq.key.bits} bits each for K and V, independent codebooks")
         if self.log_cfg.log_with_wandb and self.is_main:
             wandb.init(
                 project=self.log_cfg.project_name,
@@ -873,6 +877,8 @@ class Trainer:
                         [
                             flat_target_ids.numel(),
                             int((flat_uncond_target != -100).sum().item()),
+                            batch["term_positions"].numel() - len(batch["prefix_lengths"])
+                            if out.rvq_loss is not None else 0,
                         ],
                         dtype=torch.float64,
                         device=self.device,
@@ -899,6 +905,10 @@ class Trainer:
                                 * out.unconditional_loss
                                 * uncond_scale
                             )
+                        if out.rvq_loss is not None:
+                            loss_for_backward = loss_for_backward + out.rvq_loss * ddp_local_mean_scale(
+                                local_token_counts[2], global_token_counts[2], self.distributed.world_size
+                            )
                     else:
                         loss_for_backward = out.loss
 
@@ -924,6 +934,8 @@ class Trainer:
                             else local_token_counts.new_zeros(())
                         ),
                         norm.detach().double(),
+                        out.rvq_loss.detach().double() * local_token_counts[2]
+                        if out.rvq_loss is not None else local_token_counts.new_zeros(()),
                     ])
                     if self.distributed.is_distributed:
                         dist.all_reduce(train_stats, op=dist.ReduceOp.SUM)
@@ -936,6 +948,9 @@ class Trainer:
                     scalar_loss = conditional_loss + (
                         self.unconditional_loss_lambda * unconditional_loss
                     )
+                    if out.rvq_loss is not None:
+                        rvq_loss = (train_stats[3] / global_token_counts[2].clamp_min(1)).item()
+                        scalar_loss += rvq_loss
                     grad_norm = (
                         train_stats[2] / self.distributed.world_size
                     ).item()
@@ -961,6 +976,10 @@ class Trainer:
                         }
                         if self.unconditional_loss_lambda != 0.0:
                             log_data["train/unconditional_loss"] = unconditional_loss
+                        if out.rvq_loss is not None:
+                            log_data["train/rvq_loss"] = rvq_loss
+                            log_data["train/rvq_k_utilization"] = self.terms_model.rvq.key.utilization().item()
+                            log_data["train/rvq_v_utilization"] = self.terms_model.rvq.value.utilization().item()
                         wandb.log(log_data, step=global_step)
 
                     # Validation
