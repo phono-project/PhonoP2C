@@ -66,12 +66,36 @@ def test_independent_books_ema_ste_and_dummy():
         assert torch.equal(value, before[key])
 
 
-def test_rvq_train_decode_reload(tmp_path, tiny_cfg_dict, tiny_vocab_sizes):
+def test_bundled_kv_shared_indices_and_packing():
+    torch.manual_seed(42)
+    q = TermRVQ(64, **dict(CONFIG, bundled_kv=True, codebook_sizes=[64] * 8))
+    assert q.joint.centers.shape == (512, 128) and q.joint.bits == 48
+    k, v = torch.randn(2, 257, 4, 16, requires_grad=True).unbind()
+    dummy = torch.tensor([0])
+    (a, b), loss = q(k, v, dummy)
+    assert not a[0].any() and not b[0].any()
+    torch.testing.assert_close(q.joint.ema_count.view(8, 64).sum(1), torch.full((8,), 256 * 0.02))
+    expected = ((k - a.detach())[1:].square().mean() + (v - b.detach())[1:].square().mean()) * 0.005
+    torch.testing.assert_close(loss, expected)
+    for grad in torch.autograd.grad(a.sum() + b.sum(), (k, v)):
+        assert not grad[0].any() and grad[1:].eq(1).all()
+    q.eval()
+    (a, b), _ = q(k, v, dummy)
+    codes = q.joint.encode(torch.cat([k.flatten(1), v.flatten(1)], 1)[1:])
+    packed = q.joint.pack_codes(codes)
+    assert packed.shape == (256, 6) and packed.dtype == torch.uint8
+    assert q.joint.pack_codes(torch.full((8,), 63)).tolist() == [255] * 6
+    assert torch.equal(codes, q.joint.unpack_codes(packed))
+    torch.testing.assert_close(q.joint.decode(codes), torch.cat([a.flatten(1), b.flatten(1)], 1)[1:])
+
+
+@pytest.mark.parametrize("bundled_kv", [False, True])
+def test_rvq_train_decode_reload(bundled_kv, tmp_path, tiny_cfg_dict, tiny_vocab_sizes):
     cfg = deepcopy(tiny_cfg_dict)
     cfg["pre_model"]["layers"] = [{}, {"self_kv": False, "term_mhca": True}]
     cfg["pre_model"]["attn_config"] = {"term_mhca_heads": 2, "term_mhca_attn_dim": 16}
     cfg["terms_model"] = dict(
-        layers=[{}], attn_dim=16, mhsa_heads=2, ffn_common_dim=32, rvq=dict(CONFIG, codebook_sizes=[2, 2])
+        layers=[{}], attn_dim=16, mhsa_heads=2, ffn_common_dim=32, rvq=dict(CONFIG, bundled_kv=bundled_kv, codebook_sizes=[2, 2])
     )
     pc, oc = build_configs_from_dict(cfg, tiny_vocab_sizes)
     pre, post = PhonoP2CPreModel(pc), PhonoP2CPostModel(oc)

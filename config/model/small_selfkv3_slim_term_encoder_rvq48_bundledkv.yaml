@@ -1,0 +1,10 @@
+defaults:
+  - small_selfkv3_slim_term_encoder
+  - _self_
+
+terms_model:
+  rvq:
+    bundled_kv: true
+    codebook_sizes: [64, 64, 64, 64, 64, 64, 64, 64]
+    decay: 0.98
+    commitment_weight: 0.01

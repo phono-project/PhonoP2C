@@ -108,3 +108,11 @@ pixi run --as-is python main.py task=train model=small_selfkv3_slim_term_encoder
 ```
 
 从头训练，使用原始 Slim 的数据、召回和调度。Term Encoder 投影后、跨注意力 RoPE 前，每个真实 token 的 64 维 K 和 64 维 V 各用独立的 8 级码本，每级 8 个码字。每侧的 8 个索引按低位优先打包成 3 字节，两侧共 6 字节。训练和 Beam 验证使用量化重建向量。dummy 不参与统计或损失。训练时在拼回所有分块后更新一次码本，首批用残差聚类初始化，随后按 0.98 的衰减率更新 EMA。梯度通过整条量化链使用一次直通估计。两侧重建均方误差的均值乘 0.01 计入总损失。W&B 的 rvq_loss 已加权，rvq_k_utilization 和 rvq_v_utilization 是各级归一化困惑度的几何平均。完整训练状态随 terms_model 保存。推理只需要码字和索引，无需 EMA 计数与累积和。训练任务不导出整本词典。
+
+## Slim Term Encoder RVQ48bit BundledKV
+
+```sh
+pixi run --as-is python main.py task=train model=small_selfkv3_slim_term_encoder_rvq48_bundledkv dataset=pretrain_v3_eval1 logging=base_beta01_datasetv3_slimtermencoder_rvq48bit_bundledkv
+```
+
+将每个 token 的 K、V 依次拼为 128 维向量，每级用同一个索引选择一对 K、V 残差。8 级各有 64 个码字，共 48 bit（6 字节）。联合重建的均方误差仍乘 0.01，EMA 衰减率仍为 0.98。W&B 使用 rvq_kv_utilization 记录联合码本的归一化困惑度几何平均。

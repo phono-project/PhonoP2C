@@ -291,7 +291,11 @@ class Trainer:
         if self.terms_model is not None and self.terms_model.rvq is not None:
             self.terms_model.train()
             if self.is_main:
-                print(f"Term RVQ: {self.terms_model.rvq.key.bits} bits each for K and V, independent codebooks")
+                rvq = self.terms_model.rvq
+                if rvq.joint is not None:
+                    print(f"Term RVQ: {rvq.joint.bits} bits for bundled KV")
+                else:
+                    print(f"Term RVQ: {rvq.key.bits} bits each for K and V, independent codebooks")
         if self.log_cfg.log_with_wandb and self.is_main:
             wandb.init(
                 project=self.log_cfg.project_name,
@@ -978,8 +982,12 @@ class Trainer:
                             log_data["train/unconditional_loss"] = unconditional_loss
                         if out.rvq_loss is not None:
                             log_data["train/rvq_loss"] = rvq_loss
-                            log_data["train/rvq_k_utilization"] = self.terms_model.rvq.key.utilization().item()
-                            log_data["train/rvq_v_utilization"] = self.terms_model.rvq.value.utilization().item()
+                            rvq = self.terms_model.rvq
+                            if rvq.joint is not None:
+                                log_data["train/rvq_kv_utilization"] = rvq.joint.utilization().item()
+                            else:
+                                log_data["train/rvq_k_utilization"] = rvq.key.utilization().item()
+                                log_data["train/rvq_v_utilization"] = rvq.value.utilization().item()
                         wandb.log(log_data, step=global_step)
 
                     # Validation

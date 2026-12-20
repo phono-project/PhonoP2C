@@ -108,3 +108,11 @@ pixi run --as-is python main.py task=train model=small_selfkv3_slim_term_encoder
 ```
 
 Train from scratch with the Slim data, retrieval and schedule. Before cross-attention RoPE, each real token has independent 64-dimensional key and value quantizers with eight stages of eight entries each. Pack indices low bits first into three bytes per side, six bytes per token. Training and beam validation consume reconstructed vectors. Dummies contribute neither statistics nor loss. Initialize by clustering successive residuals on the first real batch and update EMA with decay 0.98 once per reassembled training batch. Apply one straight-through gradient per cascade. Add 0.01 times the average of the two reconstruction MSEs to the objective. W&B logs weighted rvq_loss and the geometric mean of normalized stage perplexities per side. The terms_model checkpoint includes the EMA state. Inference only needs the codewords and indices. Training does not export a full dictionary.
+
+## Slim Term Encoder RVQ48bit BundledKV
+
+```sh
+pixi run --as-is python main.py task=train model=small_selfkv3_slim_term_encoder_rvq48_bundledkv dataset=pretrain_v3_eval1 logging=base_beta01_datasetv3_slimtermencoder_rvq48bit_bundledkv
+```
+
+Concatenate K and V into one 128-dimensional vector per token. Each of eight stages selects one of 64 paired residuals with a single index, for 48 bits (6 bytes) total. Joint MSE retains the 0.01 weight and EMA decay remains 0.98. W&B reports the geometric mean of normalized stage perplexities as rvq_kv_utilization.

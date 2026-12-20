@@ -100,19 +100,26 @@ class ResidualQuantizer(nn.Module):
             for book, ids in zip(self.centers.split(self.sizes), indices.unbind(-1), strict=True)
         )
 
+    def _packing_width(self):
+        if self.sizes not in ((8,) * 8, (64,) * 8):
+            raise ValueError("Expected eight 3-bit or 6-bit codes")
+        return self.bits // 8
+
     def pack_codes(self, indices):
         """Low bits first, with each token starting on a byte boundary."""
-        if self.bits != 24 or self.sizes != (8,) * 8 or indices.shape[-1] != 8:
-            raise ValueError("Expected eight 3-bit codes")
-        shifts = 3 * torch.arange(8, device=indices.device)
+        width = self._packing_width()
+        if indices.shape[-1] != 8:
+            raise ValueError("Expected eight indices")
+        shifts = width * torch.arange(8, device=indices.device)
         value = (indices.long() << shifts).sum(-1)
-        return (value[..., None] >> (8 * torch.arange(3, device=indices.device))).to(torch.uint8)
+        return (value[..., None] >> (8 * torch.arange(width, device=indices.device))).to(torch.uint8)
 
     def unpack_codes(self, data):
-        if self.sizes != (8,) * 8 or data.shape[-1] != 3 or data.dtype != torch.uint8:
-            raise ValueError("Expected three bytes per token")
-        value = (data.long() << (8 * torch.arange(3, device=data.device))).sum(-1)
-        return (value[..., None] >> (3 * torch.arange(8, device=data.device))) & 7
+        width = self._packing_width()
+        if data.shape[-1] != width or data.dtype != torch.uint8:
+            raise ValueError(f"Expected {width} bytes per token")
+        value = (data.long() << (8 * torch.arange(width, device=data.device))).sum(-1)
+        return (value[..., None] >> (width * torch.arange(8, device=data.device))) & (self.sizes[0] - 1)
 
     def utilization(self):
         # Geometric mean of stage perplexities relative to their capacities.
@@ -139,14 +146,22 @@ class ResidualQuantizer(nn.Module):
 
 
 class TermRVQ(nn.Module):
-    """Separate K and V codebooks and EMA statistics, each spanning all heads."""
+    """Quantize all heads per token, optionally selecting one joint K/V code per stage."""
 
-    def __init__(self, width, **config):
+    def __init__(self, width, bundled_kv=False, **config):
         super().__init__()
-        self.key = ResidualQuantizer(width, **config)
-        self.value = ResidualQuantizer(width, **config)
+        self.width = width
+        self.joint = ResidualQuantizer(2 * width, **config) if bundled_kv else None
+        if self.joint is None:
+            self.key = ResidualQuantizer(width, **config)
+            self.value = ResidualQuantizer(width, **config)
 
     def forward(self, k, v, dummy_indices=None):
-        qk, k_loss = self.key(k.reshape(-1, self.key.centers.shape[1]), dummy_indices)
-        qv, v_loss = self.value(v.reshape(-1, self.value.centers.shape[1]), dummy_indices)
+        keys, values = k.reshape(-1, self.width), v.reshape(-1, self.width)
+        if self.joint is not None:
+            kv, loss = self.joint(torch.cat((keys, values), dim=-1), dummy_indices)
+            qk, qv = kv.chunk(2, dim=-1)
+            return (qk.contiguous().view_as(k), qv.contiguous().view_as(v)), loss
+        qk, k_loss = self.key(keys, dummy_indices)
+        qv, v_loss = self.value(values, dummy_indices)
         return (qk.view_as(k), qv.view_as(v)), (k_loss + v_loss) * 0.5
