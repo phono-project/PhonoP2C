@@ -1,0 +1,9 @@
+train:
+  log_with_wandb: true
+  project_name: PhonoP2C-v2
+  run_name: Base-Beta-01-datasetV3-SlimTermEncoder-RVQ96bit-BundledKV-VRefine
+  notes: Slim from scratch. Joint 128-channel KV with 12 joint and 4 V-only residual stages of 64 entries each before cross RoPE. EMA updates and straight-through gradients.
+  checkpoint_dir: ./checkpoints/base-beta-01-datasetv3-slimtermencoder-rvq96bit-bundledkv-vrefine
+  histogram_interval: 10000
+  val_interval: 5000
+  save_interval: 1

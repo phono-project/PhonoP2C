@@ -15,7 +15,7 @@ def nearest(x, centers):
 class ResidualQuantizer(nn.Module):
     """One independent stack of residual codebooks. EMA buffers never enter the optimizer."""
 
-    def __init__(self, width, codebook_sizes, decay, commitment_weight):
+    def __init__(self, width, codebook_sizes, decay, commitment_weight, v_refine_sizes=None):
         super().__init__()
         if not codebook_sizes or any(type(k) is not int or k < 2 or k & (k - 1) for k in codebook_sizes):
             raise ValueError("RVQ requires power-of-two codebook sizes >= 2")
@@ -24,7 +24,14 @@ class ResidualQuantizer(nn.Module):
         self.sizes = tuple(codebook_sizes)
         self.decay = decay
         self.commitment_weight = commitment_weight
-        self.bits = sum(k.bit_length() - 1 for k in self.sizes)
+        self.v_refine = None
+        self.code_sizes = self.sizes
+        if v_refine_sizes is not None:
+            if width % 2:
+                raise ValueError("V refinement needs equally sized K and V")
+            self.v_refine = ResidualQuantizer(width // 2, v_refine_sizes, decay, commitment_weight)
+            self.code_sizes += self.v_refine.sizes
+        self.bits = sum(k.bit_length() - 1 for k in self.code_sizes)
         self.register_buffer("centers", torch.zeros(sum(self.sizes), width))
         self.register_buffer("ema_sum", torch.zeros_like(self.centers))
         self.register_buffer("ema_count", torch.zeros(sum(self.sizes)))
@@ -77,7 +84,14 @@ class ResidualQuantizer(nn.Module):
                 totals.append(torch.cat((membership.sum(0)[:, None], membership.T @ residual), 1))
             residual = residual - book[ids]
         indices = torch.stack(codes, dim=1)
-        reconstruction = self.decode(indices)
+        reconstruction = self._decode_main(indices)
+        if self.v_refine is not None:
+            # Use the pre-EMA reconstruction. The outer forward applies STE and
+            # commitment once, after both the joint and V-only stages.
+            key, value = reconstruction.chunk(2, dim=-1)
+            extra, delta = self.v_refine._quantize(x[:, value.size(1):] - value, update)
+            indices = torch.cat((indices, extra), dim=-1)
+            reconstruction = torch.cat((key, value + delta), dim=-1)
         if update:
             stats = torch.cat(totals)
             if distributed:
@@ -94,32 +108,45 @@ class ResidualQuantizer(nn.Module):
         with torch.autocast(vectors.device.type, enabled=False):
             return self._quantize(vectors.float(), False)[0]
 
-    def decode(self, indices):
+    def _decode_main(self, indices):
         return sum(
             book[ids.long()]
             for book, ids in zip(self.centers.split(self.sizes), indices.unbind(-1), strict=True)
         )
 
-    def _packing_width(self):
-        if self.sizes not in ((8,) * 8, (64,) * 8):
-            raise ValueError("Expected eight 3-bit or 6-bit codes")
-        return self.bits // 8
+    def decode(self, indices):
+        if self.v_refine is None:
+            return self._decode_main(indices)
+        main, extra = indices.split((len(self.sizes), len(self.v_refine.sizes)), dim=-1)
+        key, value = self._decode_main(main).chunk(2, dim=-1)
+        return torch.cat((key, value + self.v_refine.decode(extra)), dim=-1)
+
+    def _codes_per_block(self):
+        # Pack independent 24-bit blocks so long cascades never overflow int64.
+        if self.code_sizes == (8,) * len(self.code_sizes) and self.bits % 24 == 0:
+            return 8
+        if self.code_sizes == (64,) * len(self.code_sizes) and self.bits % 24 == 0:
+            return 4
+        raise ValueError("Expected whole 24-bit blocks of uniform 3-bit or 6-bit codes")
 
     def pack_codes(self, indices):
         """Low bits first, with each token starting on a byte boundary."""
-        width = self._packing_width()
-        if indices.shape[-1] != 8:
-            raise ValueError("Expected eight indices")
-        shifts = width * torch.arange(8, device=indices.device)
-        value = (indices.long() << shifts).sum(-1)
-        return (value[..., None] >> (8 * torch.arange(width, device=indices.device))).to(torch.uint8)
+        n = self._codes_per_block()
+        if indices.shape[-1] != len(self.code_sizes):
+            raise ValueError(f"Expected {len(self.code_sizes)} indices")
+        shifts = (24 // n) * torch.arange(n, device=indices.device)
+        value = (indices.long().unflatten(-1, (self.bits // 24, n)) << shifts).sum(-1)
+        data = value[..., None] >> (8 * torch.arange(3, device=indices.device))
+        return data.to(torch.uint8).flatten(-2)
 
     def unpack_codes(self, data):
-        width = self._packing_width()
-        if data.shape[-1] != width or data.dtype != torch.uint8:
-            raise ValueError(f"Expected {width} bytes per token")
-        value = (data.long() << (8 * torch.arange(width, device=data.device))).sum(-1)
-        return (value[..., None] >> (width * torch.arange(8, device=data.device))) & (self.sizes[0] - 1)
+        n = self._codes_per_block()
+        if data.shape[-1] != self.bits // 8 or data.dtype != torch.uint8:
+            raise ValueError(f"Expected {self.bits // 8} bytes per token")
+        blocks = data.long().unflatten(-1, (self.bits // 24, 3))
+        value = (blocks << (8 * torch.arange(3, device=data.device))).sum(-1)
+        shifts = (24 // n) * torch.arange(n, device=data.device)
+        return ((value[..., None] >> shifts) & (self.sizes[0] - 1)).flatten(-2)
 
     def utilization(self):
         # Geometric mean of stage perplexities relative to their capacities.
@@ -150,6 +177,8 @@ class TermRVQ(nn.Module):
 
     def __init__(self, width, bundled_kv=False, **config):
         super().__init__()
+        if not bundled_kv and config.get("v_refine_sizes") is not None:
+            raise ValueError("V refinement requires bundled KV")
         self.width = width
         self.joint = ResidualQuantizer(2 * width, **config) if bundled_kv else None
         if self.joint is None:

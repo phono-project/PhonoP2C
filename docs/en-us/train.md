@@ -116,3 +116,11 @@ pixi run --as-is python main.py task=train model=small_selfkv3_slim_term_encoder
 ```
 
 Concatenate K and V into one 128-dimensional vector per token. Each of eight stages selects one of 64 paired residuals with a single index, for 48 bits (6 bytes) total. Joint MSE retains the 0.01 weight and EMA decay remains 0.98. W&B reports the geometric mean of normalized stage perplexities as rvq_kv_utilization.
+
+## Slim Term Encoder RVQ96bit BundledKV VRefine
+
+```sh
+pixi run --as-is python main.py task=train model=small_selfkv3_slim_term_encoder_rvq96_bundledkv_vrefine dataset=pretrain_v3_eval1 logging=base_beta01_datasetv3_slimtermencoder_rvq96bit_bundledkv_vrefine
+```
+
+Train Slim from scratch. Before cross-attention RoPE, reconstruct K and V with 12 joint stages. Four more stages encode the difference between the original V and its joint reconstruction, leaving K unchanged. Each stage has 64 entries. Store nine bytes of joint indices followed by three bytes of V residual indices. Use EMA decay 0.98 and one straight-through estimator for the entire cascade. The commitment loss is 0.01 times the final concatenated KV reconstruction MSE, excluding dummy tokens. The metrics rvq_kv_utilization and rvq_v_utilization report geometric mean normalized perplexity for the joint and V-only stages respectively.

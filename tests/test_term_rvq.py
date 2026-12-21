@@ -89,13 +89,56 @@ def test_bundled_kv_shared_indices_and_packing():
     torch.testing.assert_close(q.joint.decode(codes), torch.cat([a.flatten(1), b.flatten(1)], 1)[1:])
 
 
-@pytest.mark.parametrize("bundled_kv", [False, True])
-def test_rvq_train_decode_reload(bundled_kv, tmp_path, tiny_cfg_dict, tiny_vocab_sizes):
+def test_v_refine_residual_ste_and_packing():
+    torch.manual_seed(96)
+    config = dict(CONFIG, codebook_sizes=[64] * 12, v_refine_sizes=[64] * 4)
+    with pytest.raises(ValueError):
+        TermRVQ(64, **config)
+    rvq = TermRVQ(64, bundled_kv=True, **config)
+    q = rvq.joint
+    assert q.bits == 96 and q.v_refine.bits == 24
+    k, v = torch.randn(2, 257, 4, 16, requires_grad=True).unbind()
+    dummy = torch.tensor([0])
+    (a, b), loss = rvq(k, v, dummy)
+    assert not a[0].any() and not b[0].any()
+    for book in (q, q.v_refine):
+        assert book.initialized
+        counts = book.ema_count.view(-1, 64).sum(1)
+        torch.testing.assert_close(counts, torch.full_like(counts, 256 * 0.02))
+    x = torch.cat([k.flatten(1), v.flatten(1)], 1)[1:]
+    y = torch.cat([a.flatten(1), b.flatten(1)], 1)[1:]
+    torch.testing.assert_close(loss, (x - y.detach()).square().mean() * 0.01)
+    for grad in torch.autograd.grad(y.sum(), (k, v)):
+        assert not grad[0].any() and grad[1:].eq(1).all()
+    rvq.eval()
+    before = deepcopy(q.state_dict())
+    codes = q.encode(x)
+    assert codes.shape == (256, 16)
+    packed = q.pack_codes(codes)
+    assert packed.dtype == torch.uint8 and packed.shape == (256, 12)
+    assert torch.equal(q.unpack_codes(packed), codes)
+    expected = sum(int(c) << (6 * i) for i, c in enumerate(codes[0]))
+    assert bytes(packed[0].tolist()) == expected.to_bytes(12, "little")
+    main = sum(book[i] for book, i in zip(q.centers.split(64), codes[:, :12].T, strict=True))
+    delta_ids = q.v_refine.encode(x[:, 64:] - main[:, 64:])
+    assert torch.equal(delta_ids, codes[:, 12:])
+    restored = q.decode(q.unpack_codes(packed))
+    torch.testing.assert_close(restored[:, :64], main[:, :64])
+    torch.testing.assert_close(restored[:, 64:], main[:, 64:] + q.v_refine.decode(delta_ids))
+    (a, b), _ = rvq(k, v, dummy)
+    torch.testing.assert_close(restored, torch.cat([a.flatten(1), b.flatten(1)], 1)[1:])
+    for name, value in q.state_dict().items():
+        assert torch.equal(value, before[name])
+
+
+@pytest.mark.parametrize("bundled_kv,refine", [(False, None), (True, None), (True, [2, 2])])
+def test_rvq_train_decode_reload(bundled_kv, refine, tmp_path, tiny_cfg_dict, tiny_vocab_sizes):
     cfg = deepcopy(tiny_cfg_dict)
     cfg["pre_model"]["layers"] = [{}, {"self_kv": False, "term_mhca": True}]
     cfg["pre_model"]["attn_config"] = {"term_mhca_heads": 2, "term_mhca_attn_dim": 16}
     cfg["terms_model"] = dict(
-        layers=[{}], attn_dim=16, mhsa_heads=2, ffn_common_dim=32, rvq=dict(CONFIG, bundled_kv=bundled_kv, codebook_sizes=[2, 2])
+        layers=[{}], attn_dim=16, mhsa_heads=2, ffn_common_dim=32,
+        rvq=dict(CONFIG, bundled_kv=bundled_kv, codebook_sizes=[2, 2], v_refine_sizes=refine)
     )
     pc, oc = build_configs_from_dict(cfg, tiny_vocab_sizes)
     pre, post = PhonoP2CPreModel(pc), PhonoP2CPostModel(oc)

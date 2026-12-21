@@ -293,7 +293,9 @@ class Trainer:
             if self.is_main:
                 rvq = self.terms_model.rvq
                 if rvq.joint is not None:
-                    print(f"Term RVQ: {rvq.joint.bits} bits for bundled KV")
+                    extra = rvq.joint.v_refine
+                    detail = f" including {extra.bits} V-only bits" if extra is not None else ""
+                    print(f"Term RVQ: {rvq.joint.bits} bits for bundled KV{detail}")
                 else:
                     print(f"Term RVQ: {rvq.key.bits} bits each for K and V, independent codebooks")
         if self.log_cfg.log_with_wandb and self.is_main:
@@ -985,6 +987,8 @@ class Trainer:
                             rvq = self.terms_model.rvq
                             if rvq.joint is not None:
                                 log_data["train/rvq_kv_utilization"] = rvq.joint.utilization().item()
+                                if rvq.joint.v_refine is not None:
+                                    log_data["train/rvq_v_utilization"] = rvq.joint.v_refine.utilization().item()
                             else:
                                 log_data["train/rvq_k_utilization"] = rvq.key.utilization().item()
                                 log_data["train/rvq_v_utilization"] = rvq.value.utilization().item()
