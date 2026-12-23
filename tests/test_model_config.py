@@ -5,7 +5,6 @@ import pytest
 import torch
 
 from model.config import build_configs_from_dict
-from model.model import PhonoP2CPostModel
 
 
 @pytest.mark.parametrize("part,index,block_type", [
@@ -51,25 +50,8 @@ def test_block_config_checkpoint_compatibility(
     assert reloaded.layers[2]["ffn"].up_proj.out_features == 48
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_conv_encoder_preserves_sample_boundaries(
-    mixed, tiny_cfg_dict, tiny_vocab_sizes, tmp_path
-):
-    config = deepcopy(tiny_cfg_dict)
-    post = config["post_model"]
-    post.pop("mhsa_layers")
-    post["layers"] = [
-        {"type": "convnext_v2_1d", "kernel_sizes": [1, 3, 5]},
-        {"type": "mhsa"} if mixed else {"type": "convnext_v2_1d", "kernel_size": 5},
-        {"type": "convnext_v2_1d", "kernel_size": 3},
-    ]
-    _, post_cfg = build_configs_from_dict(config, tiny_vocab_sizes)
-    model = PhonoP2CPostModel(post_cfg)
-    with torch.no_grad():
-        model.layers[0].grn_scale.fill_(0.5)
-        model.layers[0].grn_bias.fill_(0.1)
-    model.save_pretrained(tmp_path)
-    model = PhonoP2CPostModel.from_pretrained(tmp_path)
+def test_encoder_preserves_sample_boundaries(tiny_models):
+    model = tiny_models[1]
     model.gradient_checkpointing = True
     ids = torch.tensor([1, 2, 3, 4, 5, 6])
     lengths = [1, 3, 2]
@@ -80,5 +62,5 @@ def test_conv_encoder_preserves_sample_boundaries(
     torch.testing.assert_close(actual, torch.cat([hidden[0] for hidden, _ in independent]))
     torch.testing.assert_close(mask, torch.cat([valid[0] for _, valid in independent]))
     actual.square().mean().backward()
-    for param in (model.layers[0].depthwise[0].weight, model.layers[0].grn_scale):
-        assert param.grad is not None and torch.isfinite(param.grad).all()
+    grad = model.layers[0]["ffn"].up_proj.weight.grad
+    assert grad is not None and torch.isfinite(grad).all()

@@ -34,8 +34,6 @@ pixi run test
 
 每个 decoder 层可分别将 `self_kv`、`pinyin_mhca` 和 `ffn` 设为 `false`，默认均为 `true`。自注意力和跨注意力在整个 decoder 中各需至少启用一层，两类缓存各有独立的紧凑层轴。
 
-post 也支持 `convnext_v2_1d`，可与 `mhsa` 混用。`kernel_size` 指定单个奇数卷积核，`kernel_sizes` 则把通道近似均分给多个尺度。卷积使用双向补零并保留音节数，GRN 只统计每条序列自己的有效音节。示例见 [small_scheme2_conv.yaml](../../config/model/small_scheme2_conv.yaml)。
-
 ## 两遍前向与缓存契约
 
 [pre 模型](../../model/model.py)是中文因果解码器：自注意力后可交叉关注拼音编码器，再经过 FFN；最终 `lm_proj` 输出汉字 logits。[post 模型](../../model/model.py)是双向拼音编码器，返回隐藏状态与逐位置合法字掩码，不输出汉字 logits，也不交叉关注 pre。

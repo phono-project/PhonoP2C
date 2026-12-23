@@ -40,7 +40,6 @@ from datasets_pipeline.dataset import collate_terms, make_collate_fn, term_model
 from dicts_pipeline.term_retrieval import TermDictionary
 from model.frozen_router import FrozenSpan3
 from model.config import build_configs_from_dict, build_terms_config
-from model.convnext import ConvNeXtV2Block1d
 from model.model import PhonoP2CPreModel, PhonoP2CPostModel
 from model.wrapper import PhonoP2CTrainWrapper
 from model.beam_search import beam_search_batch
@@ -370,14 +369,14 @@ class Trainer:
                 return []
             decay = set()
             no_decay = set()
-            whitelist_weight_modules = (torch.nn.Linear, torch.nn.Conv1d)
+            whitelist_weight_modules = (torch.nn.Linear,)
             blacklist_weight_modules = (torch.nn.LayerNorm, torch.nn.RMSNorm, torch.nn.Embedding)
 
             for mn, m in model.named_modules():
                 for pn, p in m.named_parameters():
                     fpn = f"{mn}.{pn}" if mn else pn
 
-                    if pn.endswith('bias') or (pn == "grn_scale" and isinstance(m, ConvNeXtV2Block1d)):
+                    if pn.endswith('bias'):
                         no_decay.add(fpn)
                     elif pn.endswith('weight') and isinstance(m, whitelist_weight_modules):
                         decay.add(fpn)
