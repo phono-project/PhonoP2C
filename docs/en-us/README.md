@@ -10,7 +10,7 @@ PhonoP2C generates Chinese characters from preceding Chinese text and pinyin syl
 | --- | --- | --- |
 | Prepare training data | [Data preprocessing](preprocess.md) | Corpus sampling, normalization, pinyin annotation, Arrow IPC datasets, and the training data layer |
 | Train and understand the model | [Models and training](train.md) | Encoder and decoder, training configuration, losses, evaluation, and checkpoints |
-| Try and deploy models | [Export and inference](export.md) | PyTorch demos, ExecuTorch export, quantization, and v2.2 package building |
+| Try and deploy models | [Export and inference](export.md) | PyTorch demos, ExecuTorch export, quantization, and 3.0 package building |
 
 ## From corpus to deployment
 

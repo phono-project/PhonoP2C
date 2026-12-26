@@ -52,14 +52,9 @@ pixi run python demo.py --checkpoint <checkpoint-dir> --text "今天" --pinyin t
 
 ## 导出部署 / Export for deployment
 
-在 [导出配置](config/task/export.yaml)中设置检查点、输出目录和量化方式，再导出 ExecuTorch 模型。随后使用 `tools/build_pack.py`，结合模型配置、词表及所需的分词资源组装 phono-core 模型包。完整打包参数与示例见 [中文](docs/zh-cn/export.md) / [English](docs/en-us/export.md)。
+RVQ96 导出目标为 phono-core 0.2，模型格式 3.0，词典格式 1.0。构建和验证步骤见[中文指南](docs/zh-cn/export.md)。
 
-Set the checkpoint, output directory, and quantization mode in the [export configuration](config/task/export.yaml), then export the ExecuTorch models. Use `tools/build_pack.py` with the model configuration, vocabularies, and required segmentation resources to assemble a phono-core package. See the [export guide](docs/en-us/export.md) for packaging arguments and examples.
-
-```sh
-pixi run python main.py task=export
-pixi run python tools/build_pack.py --help
-```
+For the 0.2 SDK, follow the [export guide](docs/en-us/export.md) to build and verify both resources.
 
 ## 模型概览 / Model overview
 
