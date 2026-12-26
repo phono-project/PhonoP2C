@@ -498,7 +498,6 @@ def test_pass2_self_attn_matches_reference(tiny_models):
 def test_decoder_cache_slots_are_independent(tiny_cfg_dict, tiny_vocab_sizes, tmp_path):
     from copy import deepcopy
 
-    from export.task import _CrossKvProjector
     from loss import get_loss_fn
     from model.beam_search import create_pre_kv_cache
     from model.config import build_configs_from_dict
@@ -530,7 +529,7 @@ def test_decoder_cache_slots_are_independent(tiny_cfg_dict, tiny_vocab_sizes, tm
 
     tokens = torch.tensor([[1, 2]])
     source = post(torch.tensor([[30, 31]]))[0]
-    cross_kv = _CrossKvProjector(pre)(source)
+    cross_kv = torch.stack([torch.stack(pre.layers[i]["mhca"].project_kv(source)) for i in pre.cross_kv_layers])
     self_kv = create_pre_kv_cache(pre, 1, tokens.device, source.dtype)
     assert cross_kv.shape[0] == 1
     assert self_kv.shape[0] == 2

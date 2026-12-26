@@ -1,39 +1,76 @@
-from pathlib import Path
+import json
+import sqlite3
+from types import SimpleNamespace
 
 import pytest
-import torch
-from omegaconf import OmegaConf
 
-from export.task import DTYPES, load_model_from_checkpoint, run_export
-
-
-def _export_config():
-    config_path = Path(__file__).parents[1] / "config" / "task" / "export.yaml"
-    return OmegaConf.load(config_path)
+from export.dictionary import convert, initialize
+from export.package import check_checkpoint, generate
 
 
-def test_export_config_exposes_inputs_outputs_and_quantization():
-    cfg = _export_config()
-
-    assert cfg.task_type == "export"
-    assert cfg.checkpoint_dir
-    assert cfg.output_dir
-    assert cfg.outputs.pre_model.endswith(".pte")
-    assert cfg.outputs.post_model.endswith(".pte")
-    assert cfg.quantization.mode in {"none", "w8a8", "w4a8"}
-    assert cfg.dtype in DTYPES
-
-
-def test_export_rejects_non_cpu_device_before_loading_checkpoint():
-    cfg = _export_config()
-    cfg.device = "cuda"
-
-    with pytest.raises(ValueError, match="requires task.device=cpu"):
-        run_export(cfg)
-
-
-def test_checkpoint_loader_requires_both_models(tmp_path):
+def test_bad_checkpoint(tmp_path):
     (tmp_path / "pre_model").mkdir()
+    (tmp_path / "pre_model/config.json").write_text(
+        json.dumps(
+            {
+                "model_dim": 768,
+                "layers": [],
+                "mhsa_heads": 4,
+                "attn_dim": 256,
+                "rope_theta": 1000,
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="pre"):
+        check_checkpoint(tmp_path)
 
-    with pytest.raises(FileNotFoundError, match="pre_model/ and post_model/"):
-        load_model_from_checkpoint(tmp_path, torch.device("cpu"))
+
+def test_readings():
+    initialize(None, None, None)
+    assert convert([("嗯啊", "n a")]) == [("嗯啊", "n a", None)]
+    for reading in ["b j", "bei  jing", " bei jing", "bei j", "n a", "bei Jing"]:
+        with pytest.raises(ValueError):
+            convert([("北京", reading)])
+
+
+def test_plain_dictionary(tmp_path):
+    source = tmp_path / "dict.csv"
+    metadata = tmp_path / "meta.json"
+    metadata.write_text(
+        json.dumps(
+            {
+                "id": "test",
+                "revision": 1,
+                "name": "Test",
+                "languages": ["zh-CN"],
+                "author": "test",
+                "license": "NOASSERTION",
+                "sources": [],
+                "description": "test",
+            }
+        )
+    )
+    args = SimpleNamespace(
+        output=tmp_path / "pack",
+        kind="dictionary",
+        csv=source,
+        model=None,
+        core=None,
+        workers=1,
+        metadata=metadata,
+    )
+    source.write_text("word,pinyin\n长大,zhang da\n长大,zhang da\n", encoding="utf8")
+    with pytest.raises(ValueError, match="duplicate"):
+        generate(args)
+    assert not args.output.exists()
+    source.write_text("word,pinyin\n长大,zhang da\n长大,chang da\n", encoding="utf8")
+    generate(args)
+    manifest = json.loads((args.output / "manifest.json").read_text())
+    assert manifest["dictionary"]["encoding"] is None
+    with sqlite3.connect(args.output / "dictionary.sqlite3") as db:
+        assert db.execute("select count(*),count(codes) from entry").fetchone() == (
+            2,
+            0,
+        )
+    with pytest.raises(FileExistsError):
+        generate(args)

@@ -7,6 +7,10 @@ from omegaconf import DictConfig
 @hydra.main(version_base=None, config_path="config", config_name="config")
 def main(cfg: DictConfig) -> None:
     task_name = cfg.task.get("task_type", "train")
+    if task_name == "export":
+        from export.task import run_export
+        run_export(cfg.task)
+        return
     if task_name == "term_router":
         from tasks.term_router import run_term_router
 
@@ -92,14 +96,9 @@ def main(cfg: DictConfig) -> None:
 
     # Dispatch to the appropriate task handler.
     try:
-        if task_name == "export":
-            from export import run_export
-
-            run_export(cfg.task)
-        else:
-            from tasks.train import Trainer
-            trainer = Trainer(cfg, distributed)
-            trainer.train()
+        from tasks.train import Trainer
+        trainer = Trainer(cfg, distributed)
+        trainer.train()
     finally:
         if distributed is not None:
             destroy_distributed()
